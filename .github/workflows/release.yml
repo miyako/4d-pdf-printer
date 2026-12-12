@@ -1,0 +1,343 @@
+name: Signed release
+
+# Builds x64 and ARM64 natively, bundles them, has miyako/4d-windows-signing sign the bundle with
+# the fourD-public Azure Artifact Signing profile, verifies the signature and assembles the
+# sideload kit. See desktop-pdf/STORE.md "Signed releases from GitHub Actions".
+#
+#   canary   Own-code-only bundle (no renderer runtime). Proves the signing path; publishes nothing.
+#   release  Full bundle with the renderer runtime, attached to a DRAFT GitHub release.
+#            Refused until the runtime is release-cleared and the repository has a LICENSE.
+#
+# The central signer accepts only this exact workflow, on main, started by workflow_dispatch, and
+# only the single file GenericPrintToPDF.msixbundle whose Publisher is the certificate subject.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: canary (own code only, nothing published) or release (draft GitHub release)
+        type: choice
+        options: [canary, release]
+        default: canary
+        required: true
+      version:
+        description: Package version major.minor.build.0 (higher than every earlier release)
+        type: string
+        required: true
+      expected_sha:
+        description: Approved 40-hex commit on main that this run must build
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: signed-release
+  cancel-in-progress: false
+
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  # Must equal the fourD-public certificate subject (policy expected_subject in 4d-windows-signing):
+  # Windows installs a package only when its signer subject equals the manifest Publisher.
+  RELEASE_PUBLISHER: CN=株式会社フォーディー・ジャパン, O=株式会社フォーディー・ジャパン, L=渋谷区, S=Tokyo-to, C=JP
+  RELEASE_IDENTITY_NAME: ${{ vars.RELEASE_IDENTITY_NAME || 'FourDJapan.GenericPrintToPDF' }}
+  RELEASE_PUBLISHER_DISPLAY_NAME: ${{ vars.RELEASE_PUBLISHER_DISPLAY_NAME || '株式会社フォーディー・ジャパン' }}
+  # Fixed name: the central policy allowlists exactly this file.
+  SIGNING_FILE: GenericPrintToPDF.msixbundle
+
+jobs:
+  preflight:
+    name: Approve source, version and release gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check dispatch, source, version and clearance
+        id: gate
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]] ||
+            { echo 'Dispatch this workflow manually from main; the central signer refuses anything else.' >&2; exit 1; }
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'expected_sha must be 40 hex digits.' >&2; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "${EXPECTED_SHA,,}" && "$GITHUB_SHA" == "${EXPECTED_SHA,,}" ]] ||
+            { echo 'main moved: the checked-out commit is not expected_sha. STOP and re-approve.' >&2; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0$ ]] ||
+            { echo 'version must be major.minor.build.0 (the Store reserves the revision field).' >&2; exit 1; }
+          [[ "$MODE" == canary || "$MODE" == release ]] || { echo 'Unknown mode.' >&2; exit 1; }
+          if [[ "$MODE" == release ]]; then
+            # Release-clearance gates from desktop-pdf/STORE.md, checked before hours of native builds.
+            if grep -q 'INTERNAL-TEST-DELIVERY.txt' renderer/tools/inventory-windows.ps1; then
+              echo 'The renderer runtime is not release-cleared: inventory-windows.ps1 still marks every runtime INTERNAL-TEST-DELIVERY.' >&2
+              echo 'Complete the LGPL/notice clearance in desktop-pdf/STORE.md first, or dispatch mode=canary.' >&2
+              exit 1
+            fi
+            [[ -f LICENSE ]] || { echo 'No repository LICENSE: choose one before publishing binaries (desktop-pdf/STORE.md).' >&2; exit 1; }
+            if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" >/dev/null; then
+              echo "Tag v$VERSION already exists; choose a higher version." >&2; exit 1
+            fi
+          fi
+          { echo "mode=$MODE"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Native ${{ matrix.arch }} release package
+    needs: preflight
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            buildArch: x64
+            runner: windows-2022
+            visualStudio: '2022'
+          - arch: arm64
+            buildArch: ARM64
+            runner: windows-11-arm
+            visualStudio: '2026'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MODE: ${{ needs.preflight.outputs.mode }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      BUILD_ARCH: ${{ matrix.buildArch }}
+      VISUAL_STUDIO: ${{ matrix.visualStudio }}
+      VCPKG_COMMIT: 866e9e258a76437074a5cf02d4c2d71b53bff2f8
+      VCPKG_DISABLE_METRICS: '1'
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify native runner and pinned source objects
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          if ($actual -cne $env:TARGET_ARCH) { throw "Native OS architecture mismatch: $actual" }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Checkout is not the approved commit.' }
+          git fetch --no-tags --depth=1 origin 8b34e5669bec822bb82768fd61b0483bbdd74567 12cc27915d08fcf29c5b1f00c422e0a16cc23e1b ae53b92a5e1f3fa442f41246079cde7e2f4afd47 245373012067c928781e5c85b7aafddd191b800d 66740903d715cbd9a6572486eefb83c4fe7b9375 5f2382888fe8b892a83b07c832654818f7ec2fdd
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned source comparison objects unavailable.' }
+      - name: Build, test and package own code (unsigned engineering package)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
+          $cmake = (Get-Command cmake -CommandType Application -ErrorAction Stop).Source
+          $out = Join-Path $env:RUNNER_TEMP 'rel'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $common = @{ Architecture = $env:BUILD_ARCH; VisualStudioVersion = $env:VISUAL_STUDIO; CMakePath = $cmake }
+          & ./desktop-pdf/build.ps1 -Stage Build @common -OutputRoot "$out/build" -PythonPath $python
+          & ./desktop-pdf/build.ps1 -Stage Package @common -OutputRoot "$out/package" -BuildDirectory "$out/build/build"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: env.MODE == 'release'
+        with:
+          python-version: '3.12'
+          architecture: x64 # Interpreter may be emulated; target worker must be native.
+      - name: Build and test the native renderer runtime
+        if: env.MODE == 'release'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Prepare -VisualStudioVersion $env:VISUAL_STUDIO
+          & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Build
+          & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Test
+      - name: Make the release package with the signing publisher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'rel'
+          $identity = @{ IdentityName = $env:RELEASE_IDENTITY_NAME; Publisher = $env:RELEASE_PUBLISHER
+              PublisherDisplayName = $env:RELEASE_PUBLISHER_DISPLAY_NAME; Version = $env:VERSION }
+          $content = if ($env:MODE -eq 'release') {
+              @{ RuntimeRoot = Join-Path $PWD "renderer/build-runtime-$env:TARGET_ARCH" }
+          } else { @{ OwnCodeOnly = $true } }
+          & ./desktop-pdf/release.ps1 -Stage Package -OutputRoot "$out/release-$env:TARGET_ARCH" `
+              -EngineeringPackage "$out/package/DesktopPdfIntegration.msix" @identity @content
+      - name: Hand the per-architecture package to the bundle job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-package-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/rel/release-${{ matrix.arch }}/*.msix
+            ${{ runner.temp }}/rel/release-${{ matrix.arch }}/release-evidence.json
+          if-no-files-found: error
+          retention-days: 1
+
+  bundle:
+    name: Bundle and hand over the unsigned bundle
+    needs: [preflight, build]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+      bundle-sha256: ${{ steps.bundle.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-package-*
+          path: ${{ runner.temp }}/parts
+      - name: Bundle both architectures and check the publisher
+        id: bundle
+        env:
+          MODE: ${{ needs.preflight.outputs.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = Join-Path $env:RUNNER_TEMP 'parts'
+          $packages = @(Get-ChildItem -LiteralPath $parts -Recurse -Filter '*.msix' -File | ForEach-Object FullName)
+          if ($packages.Count -ne 2) { throw "Expected the x64 and arm64 packages, found $($packages.Count)." }
+          $out = Join-Path $env:RUNNER_TEMP 'bundle'
+          & ./desktop-pdf/release.ps1 -Stage Bundle -OutputRoot $out -ReleasePackages $packages
+          $evidence = Get-Content -LiteralPath "$out/release-evidence.json" -Raw | ConvertFrom-Json
+          if ($evidence.identity.publisher -cne $env:RELEASE_PUBLISHER) { throw 'Bundle Publisher is not the signing certificate subject.' }
+          if ([bool]$evidence.own_code_only -ne ($env:MODE -eq 'canary')) { throw 'Bundle content does not match the selected mode.' }
+          $upload = Join-Path $env:RUNNER_TEMP 'unsigned'
+          New-Item -ItemType Directory -Path $upload | Out-Null
+          Copy-Item -LiteralPath $evidence.bundle -Destination (Join-Path $upload $env:SIGNING_FILE)
+          $sha = (Get-FileHash -LiteralPath (Join-Path $upload $env:SIGNING_FILE) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -cne $evidence.bundle_sha256) { throw 'Bundle copy drifted.' }
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Copy-Item -LiteralPath "$out/release-evidence.json" -Destination (Join-Path $env:RUNNER_TEMP 'bundle-evidence.json')
+      - name: Keep bundle evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle-evidence
+          path: ${{ runner.temp }}/bundle-evidence.json
+          if-no-files-found: error
+          retention-days: 30
+      # The central service requires this exact artifact name and a single policy-listed file.
+      - name: Upload exactly the unsigned bundle for the central signer
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned/${{ env.SIGNING_FILE }}
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Central Azure Artifact Signing
+    needs: bundle
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    # Pin = the 4d-windows-signing commit that admits MSIX bundles. The shared Entra FIC's
+    # job_workflow_ref must name this exact SHA; change both together.
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@09964a4f21d39f2d2b26b0276e6a52ab22b30bcd
+    with:
+      unsigned-artifact-id: ${{ needs.bundle.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.bundle.outputs.artifact-digest }}
+
+  verify:
+    name: Verify signature and assemble the sideload kit
+    needs: [preflight, bundle, sign]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      UNSIGNED_SHA256: ${{ needs.bundle.outputs.bundle-sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed
+      - name: Bind the signed bundle to this run and its unsigned input
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'signed'
+          $evidence = Get-Content -LiteralPath "$root/evidence.json" -Raw | ConvertFrom-Json
+          $files = @($evidence.files)
+          if ($files.Count -ne 1 -or $files[0].path -cne $env:SIGNING_FILE) { throw 'Signing evidence does not cover exactly the bundle.' }
+          if ($evidence.source.commit -cne $env:GITHUB_SHA -or "$($evidence.source.run_id)" -cne $env:GITHUB_RUN_ID -or
+              "$($evidence.source.run_attempt)" -cne $env:GITHUB_RUN_ATTEMPT) { throw 'Signing evidence is from another run.' }
+          if ($files[0].original_sha256 -cne $env:UNSIGNED_SHA256) { throw 'The service signed a different unsigned bundle.' }
+          $signed = Join-Path $root "signed/$env:SIGNING_FILE"
+          if ((Get-FileHash -LiteralPath $signed -Algorithm SHA256).Hash.ToLowerInvariant() -cne $files[0].signed_sha256) {
+              throw 'Signed bundle differs from the signing evidence.'
+          }
+          if ($files[0].signature.subject -cne $env:RELEASE_PUBLISHER) { throw 'Unexpected signer subject.' }
+      - name: Verify on Windows and assemble the sideload kit
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $named = Join-Path $env:RUNNER_TEMP "named/$($env:RELEASE_IDENTITY_NAME)_$($env:VERSION).msixbundle"
+          New-Item -ItemType Directory -Path (Split-Path $named) | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "signed/signed/$env:SIGNING_FILE") -Destination $named
+          $kit = Join-Path $env:RUNNER_TEMP 'kit'
+          & ./desktop-pdf/release.ps1 -Stage Kit -OutputRoot $kit -Package $named -ExpectedPublisher $env:RELEASE_PUBLISHER
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'signed/evidence.json') -Destination "$kit/signing-evidence.json"
+          $suffix = if ($env:MODE -eq 'canary') { '-canary-no-renderer' } else { '' }
+          $zip = Join-Path $env:RUNNER_TEMP "dist/GenericPrintToPDF-$($env:VERSION)$suffix-sideload.zip"
+          New-Item -ItemType Directory -Path (Split-Path $zip) | Out-Null
+          Compress-Archive -Path "$kit/*" -DestinationPath $zip
+          Copy-Item -LiteralPath $named -Destination (Split-Path $zip)
+          Get-ChildItem (Split-Path $zip) | ForEach-Object {
+              '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath (Join-Path (Split-Path $zip) 'SHA256SUMS.txt') -Encoding ascii
+      - name: Keep the signed kit
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-release-${{ needs.preflight.outputs.mode }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Draft GitHub release
+    needs: [preflight, verify]
+    if: needs.preflight.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-release-release
+          path: dist
+      - name: Create a draft release (publish it by hand after a device check)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Generic Print to PDF $VERSION" \
+            --notes "Signed with Azure Artifact Signing (fourD-public). Install: unzip the sideload kit and run Install.cmd. Verify hashes with SHA256SUMS.txt. Built by run $GITHUB_RUN_ID from $GITHUB_SHA."

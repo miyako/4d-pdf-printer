@@ -88,6 +88,64 @@ The development identity (`Miyako.DesktopPdfIntegration`, `CN=DesktopPdfPrototyp
 default, so a release built without identity parameters updates an installed engineering package
 for device testing.
 
+## 4a. Signed releases from GitHub Actions
+
+`.github/workflows/release.yml` produces sideload releases signed with the 4D Japan **Azure Artifact
+Signing** profile (`fourD-japan/fourD-public`) through the central service
+[miyako/4d-windows-signing](https://github.com/miyako/4d-windows-signing). No certificate or secret
+lives in this repository, and users do not import a `.cer`: the signer chains to *Microsoft
+Identity Verification Root Certificate Authority 2020*, which Windows already trusts.
+
+| Mode | Content | Result |
+|---|---|---|
+| `canary` | Own code only, no `Runtime\` (cannot render PDFs) | Workflow artifact `signed-release-canary`; nothing published |
+| `release` | Full bundle with the renderer runtime | Draft GitHub release `v<version>`; publish it by hand after a device check |
+
+Run it from **main** only (*Actions > Signed release > Run workflow*), with `version`
+(`major.minor.build.0`, higher than every earlier release) and `expected_sha` (the exact main commit
+you approve; the run stops if main moved). The jobs:
+
+1. **preflight**: dispatch/ref/SHA/version checks. `release` also refuses while
+   `renderer/tools/inventory-windows.ps1` still writes `INTERNAL-TEST-DELIVERY.txt`, while there is no
+   `LICENSE`, or when the tag exists (section 1).
+2. **build** (native x64 and ARM64): `build.ps1` Build + Package (CTests included), renderer runtime
+   in `release` mode, then `release.ps1 -Stage Package` with Publisher set to the certificate subject
+   `CN=株式会社フォーディー・ジャパン, O=株式会社フォーディー・ジャパン, L=渋谷区, S=Tokyo-to, C=JP`.
+   Windows installs a package only when its signer subject equals this Publisher.
+3. **bundle**: `release.ps1 -Stage Bundle`, then uploads exactly `GenericPrintToPDF.msixbundle` as
+   `windows-unsigned-<run>-<attempt>`. This job has no OIDC permission.
+4. **sign**: the central reusable workflow, pinned by full SHA. It re-checks this repository, workflow,
+   branch, event, run and artifact digest against its policy, confirms the bundle and every member are
+   unsigned with the expected Publisher, signs with SHA-256 and an RFC 3161 timestamp, and verifies
+   subject, profile EKU and pinned roots.
+5. **verify**: binds the signed bundle to this run and its unsigned input, then
+   `release.ps1 -Stage Kit` checks the signature on Windows and assembles the kit (`Install.cmd`,
+   scripts, `INSTALL.md`, `signing-evidence.json`) plus `SHA256SUMS.txt`.
+6. **publish** (`release` only): draft GitHub release.
+
+Only the package/bundle signature is added. The PE files inside are not individually signed: the
+bundled runtime's hashes are pinned by `runtime-imports.json` and checked at print time, so signing
+them would need a runtime inventory regenerated after signing.
+
+Identity defaults: `FourDJapan.GenericPrintToPDF`, publisher display name
+`株式会社フォーディー・ジャパン`. Override with the repository variables `RELEASE_IDENTITY_NAME` and
+`RELEASE_PUBLISHER_DISPLAY_NAME`. The package family differs from the development identity, so a
+signed release installs side by side with an engineering build rather than updating it. A Store
+submission still uses the Partner Center identity (section 2) and is re-signed by the Store.
+
+### One-time activation
+
+1. Merge the 4d-windows-signing change that admits MSIX bundles. Merge it with a merge commit, not a
+   squash, so the pinned commit `09964a4f21d39f2d2b26b0276e6a52ab22b30bcd` stays on its main.
+2. Point the shared Entra flexible FIC's `job_workflow_ref` at
+   `miyako/4d-windows-signing/.github/workflows/sign-windows.yml@09964a4f21d39f2d2b26b0276e6a52ab22b30bcd`.
+   The pin in `release.yml` and the FIC must always name the same SHA.
+3. Dispatch `oidc-subject-probe.yml` from main and check that its `sub` equals the policy entry's
+   `oidc_subject` (`repo:miyako@1725068/4d-pdf-printer@1436676651:ref:refs/heads/main` assumed). Fix
+   the policy if it differs, then merge the enrollment.
+4. Dispatch `release.yml` with `mode=canary`, then install the canary kit on a Windows 11 24H2 device:
+   `Install.cmd` must report "trusted by Windows" and both queues must appear. Uninstall it afterwards.
+
 ## 5. Submission
 
 - *Packages*: upload the `.msixupload`. Device family: Windows 10/11 Desktop. The manifest's
@@ -117,7 +175,6 @@ for device testing.
   Reviewers may treat that as broken. Options: give it a short "how to use" page, or hide it with
   `AppListEntry="none"` (Store may then require another discoverable entry point).
 - Print Support App virtual printers published by individuals are uncommon in the Store; if
-  certification rejects the extension, the fallback is a signed sideload release (OV certificate
-  or SignPath Foundation) using the same kit.
+  certification rejects the extension, the fallback is the signed sideload release from section 4a.
 - The silent queue renders nothing for unregistered jobs, which a tester may report as a defect;
   the certification note above explains it.

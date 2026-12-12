@@ -24,10 +24,12 @@ app with its dependencies and adds both printers within a few seconds. Updates a
 
 ### Sideload build (testing, or before the Store listing is live)
 
-1. Unzip the release folder. It contains the `.msixbundle` (or `.msix`), a `.cer` certificate,
-   `Install.cmd` and helper scripts.
+1. Unzip the release folder. It contains the `.msixbundle` (or `.msix`), `Install.cmd` and helper
+   scripts (test builds also contain a `.cer` certificate).
 2. Double-click **`Install.cmd`**. It:
-   - trusts the included certificate if Windows does not trust it yet (one UAC prompt);
+   - checks the signature. Releases from the project's GitHub Releases page are signed by
+     株式会社フォーディー・ジャパン and already trusted by Windows, so nothing is imported. Test builds
+     signed with a development certificate include a `.cer`, which it trusts (one UAC prompt);
    - downloads the Microsoft Visual C++ runtime framework only if it is missing;
    - installs or updates the package for your user account;
    - waits for both printers to appear and, if PowerShell 7 is installed, runs `VerifyInstall.ps1`.

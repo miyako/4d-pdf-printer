@@ -13,13 +13,19 @@ Stages (each writes into a NEW absolute -OutputRoot):
             runtime is release-cleared, the .msixupload that Partner Center accepts.
   SignCopy  Signs a copy of a release .msix/.msixbundle for sideloading with a code-signing
             certificate whose subject equals the package Publisher, and exports its .cer.
+  Kit       Verifies a release .msix/.msixbundle that was already signed elsewhere (the GitHub
+            release workflow signs through miyako/4d-windows-signing) and assembles the sideload
+            kit around it. The signer must chain to a trusted root, so no .cer is shipped.
+
+Package -OwnCodeOnly omits the renderer runtime. It exists only for the signing canary: the result
+installs, but cannot render PDFs, and Bundle never turns it into a .msixupload.
 
 The engineering build pipeline (build.ps1) is not modified; its tested binaries are used as is.
 See STORE.md for the Partner Center values and the full release procedure.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Package', 'Bundle', 'SignCopy')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('Package', 'Bundle', 'SignCopy', 'Kit')][string]$Stage,
     [Parameter(Mandatory)][string]$OutputRoot,
     [string]$EngineeringPackage, [string]$RuntimeRoot, [string]$AssetsDirectory,
     [string]$IdentityName = 'Miyako.DesktopPdfIntegration',
@@ -28,9 +34,9 @@ param(
     [string]$DisplayName = 'Generic Print to PDF',
     [string]$Description = 'Virtual PDF printer: an interactive Save As queue and a silent queue for automation.',
     [string]$Version = '0.2.0.0',
-    [switch]$AllowInternalTestRuntime,
+    [switch]$AllowInternalTestRuntime, [switch]$OwnCodeOnly,
     [string[]]$ReleasePackages,
-    [string]$Package, [string]$CertificateThumbprint
+    [string]$Package, [string]$CertificateThumbprint, [string]$ExpectedPublisher
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -196,7 +202,11 @@ try {
         if ($IdentityName -notmatch '^[A-Za-z0-9.-]{3,50}$') { throw 'IdentityName must match the Partner Center Package/Identity/Name.' }
         if ($Publisher -notmatch '^CN=') { throw 'Publisher must be the Partner Center Package/Identity/Publisher (CN=...).' }
         $engineering = Absolute $EngineeringPackage '-EngineeringPackage'
-        $runtime = Absolute $RuntimeRoot '-RuntimeRoot' 'Container'
+        if ($OwnCodeOnly) {
+            if ($RuntimeRoot -or $AllowInternalTestRuntime) { throw '-OwnCodeOnly takes no -RuntimeRoot or -AllowInternalTestRuntime.' }
+        } else {
+            $runtime = Absolute $RuntimeRoot '-RuntimeRoot' 'Container'
+        }
         $receipt = Json (Join-Path ([IO.Path]::GetDirectoryName($engineering)) 'package-evidence.json')
         if ($receipt.schema -cne '4d-pdf-printer.own-package' -or $receipt.stage -cne 'Package' -or $receipt.outcome -cne 'success' -or
             $receipt.package_sha256 -cne (Digest $engineering)) { throw 'Engineering package must be the unsigned build.ps1 -Stage Package output with its successful package-evidence.json.' }
@@ -205,11 +215,17 @@ try {
         $evidence.architecture = $arch; $evidence.source_sha = $receipt.source_sha
         $evidence.engineering_package = [ordered]@{ path = $engineering; sha256 = $receipt.package_sha256 }
 
-        $evidence.runtime = Assert-Runtime $runtime $arch
-        $evidence.runtime.root = $runtime
-        $internal = Test-Path -LiteralPath (Join-Path $runtime 'INTERNAL-TEST-DELIVERY.txt')
-        if ($internal -and -not $AllowInternalTestRuntime) {
-            throw 'Runtime carries INTERNAL-TEST-DELIVERY.txt (not release-cleared). Use -AllowInternalTestRuntime for sideload testing only.'
+        $evidence.own_code_only = [bool]$OwnCodeOnly
+        if ($OwnCodeOnly) {
+            $evidence.runtime = 'omitted: own-code-only signing canary'
+            $internal = $false
+        } else {
+            $evidence.runtime = Assert-Runtime $runtime $arch
+            $evidence.runtime.root = $runtime
+            $internal = Test-Path -LiteralPath (Join-Path $runtime 'INTERNAL-TEST-DELIVERY.txt')
+            if ($internal -and -not $AllowInternalTestRuntime) {
+                throw 'Runtime carries INTERNAL-TEST-DELIVERY.txt (not release-cleared). Use -AllowInternalTestRuntime for sideload testing only.'
+            }
         }
         $evidence.internal_test_runtime = $internal
 
@@ -227,8 +243,10 @@ try {
             if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item -Recurse -Force }
         }
         if (Test-Path -LiteralPath (Join-Path $stagePath 'Runtime')) { throw 'Engineering package unexpectedly contains Runtime\.' }
-        Copy-Item -LiteralPath $runtime -Destination (Join-Path $stagePath 'Runtime') -Recurse
-        if ((Assert-Runtime (Join-Path $stagePath 'Runtime') $arch).inventory -cne $evidence.runtime.inventory) { throw 'Runtime copy drifted.' }
+        if (-not $OwnCodeOnly) {
+            Copy-Item -LiteralPath $runtime -Destination (Join-Path $stagePath 'Runtime') -Recurse
+            if ((Assert-Runtime (Join-Path $stagePath 'Runtime') $arch).inventory -cne $evidence.runtime.inventory) { throw 'Runtime copy drifted.' }
+        }
 
         $assets = Join-Path $stagePath 'Assets'
         Remove-Item -LiteralPath $assets -Recurse -Force; New-Item -ItemType Directory -Path $assets | Out-Null
@@ -273,13 +291,18 @@ try {
                 throw 'All bundled packages must share identity name, publisher and version.'
             }
         }
+        $ownCode = @($parts | Where-Object { $_.PSObject.Properties.Name -contains 'own_code_only' -and $_.own_code_only })
+        if ($ownCode.Count -ne 0 -and $ownCode.Count -ne $parts.Count) { throw 'Do not bundle own-code-only canary packages with runtime packages.' }
+        $evidence.own_code_only = $ownCode.Count -ne 0
         $architectures = @($parts | ForEach-Object architecture)
         if (@($architectures | Sort-Object -Unique).Count -ne $architectures.Count) { throw 'One package per architecture.' }
         $bundle = Join-Path $out "$($first.name)_$($first.version).msixbundle"
         Checked $makeappx @('bundle', '/d', $inputs, '/p', $bundle, '/bv', $first.version)
         $evidence.identity = $first; $evidence.architectures = $architectures
         $evidence.bundle = $bundle; $evidence.bundle_sha256 = Digest $bundle
-        if (@($parts | Where-Object internal_test_runtime).Count -eq 0) {
+        if ($evidence.own_code_only) {
+            $evidence.upload = 'skipped: own-code-only signing canary has no renderer runtime'
+        } elseif (@($parts | Where-Object internal_test_runtime).Count -eq 0) {
             $upload = Join-Path $out "$($first.name)_$($first.version).msixupload"
             $zip = [IO.Compression.ZipFile]::Open($upload, [IO.Compression.ZipArchiveMode]::Create)
             try { [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $bundle, [IO.Path]::GetFileName($bundle)) | Out-Null }
@@ -288,7 +311,7 @@ try {
         } else {
             $evidence.upload = 'skipped: a bundled runtime is not release-cleared (INTERNAL-TEST-DELIVERY.txt)'
         }
-    } else {
+    } elseif ($Stage -eq 'SignCopy') {
         $unsigned = Absolute $Package '-Package'
         $extension = [IO.Path]::GetExtension($unsigned).ToLowerInvariant()
         if ($extension -notin '.msix', '.msixbundle') { throw '-Package must be a release .msix or .msixbundle.' }
@@ -315,6 +338,33 @@ try {
         }
         $evidence.unsigned_sha256 = $before; $evidence.signed = $signed; $evidence.signed_sha256 = Digest $signed
         $evidence.certificate = [ordered]@{ path = $cer; subject = $cert.Subject; thumbprint = $cert.Thumbprint; not_after = $cert.NotAfter.ToString('o') }
+    } else {
+        $signedInput = Absolute $Package '-Package'
+        $extension = [IO.Path]::GetExtension($signedInput).ToLowerInvariant()
+        if ($extension -notin '.msix', '.msixbundle') { throw '-Package must be a signed release .msix or .msixbundle.' }
+        if ($null -eq (Read-ZipText $signedInput 'AppxSignature.p7x')) { throw '-Package is not signed.' }
+        $manifestText = if ($extension -eq '.msix') { Read-ZipText $signedInput 'AppxManifest.xml' } else { Read-ZipText $signedInput 'AppxMetadata/AppxBundleManifest.xml' }
+        if ($null -eq $manifestText) { throw '-Package has no package or bundle manifest.' }
+        $identity = ([xml]$manifestText).DocumentElement.Identity
+        $publisherName = $identity.Publisher
+        if ($ExpectedPublisher -and $publisherName -cne $ExpectedPublisher) { throw "Package Publisher '$publisherName' is not -ExpectedPublisher." }
+        $signature = Get-AuthenticodeSignature -LiteralPath $signedInput
+        # Valid means the signature verifies and the signer chains to a root this machine trusts.
+        if ($signature.Status -ne 'Valid') { throw "Package signature is not valid on this machine: $($signature.Status) $($signature.StatusMessage)" }
+        if ($signature.SignerCertificate.Subject -cne $publisherName) { throw 'Signer subject does not equal the package Publisher.' }
+        if (-not $signature.TimeStamperCertificate) { throw 'Package signature has no timestamp; it would stop verifying when the certificate expires.' }
+        Checked $signtool @('verify', '/pa', $signedInput)
+        $kitPackage = Join-Path $out ([IO.Path]::GetFileName($signedInput))
+        Copy-Item -LiteralPath $signedInput -Destination $kitPackage
+        if ((Digest $kitPackage) -cne (Digest $signedInput)) { throw 'Signed package copy drifted.' }
+        foreach ($name in 'tools/Install.cmd', 'tools/Install-Sideload.ps1', 'tools/Uninstall.ps1', 'tools/VerifyInstall.ps1', 'INSTALL.md') {
+            Copy-Item -LiteralPath (Join-Path $root $name) -Destination $out
+        }
+        $evidence.identity = [ordered]@{ name = $identity.Name; publisher = $publisherName; version = $identity.Version }
+        $evidence.signed = $kitPackage; $evidence.signed_sha256 = Digest $kitPackage
+        $evidence.signature = [ordered]@{ status = "$($signature.Status)"; subject = $signature.SignerCertificate.Subject
+            thumbprint = $signature.SignerCertificate.Thumbprint; not_after = $signature.SignerCertificate.NotAfter.ToString('o')
+            timestamp_subject = $signature.TimeStamperCertificate.Subject; certificate_shipped = $false }
     }
     $evidence.outcome = 'success'
 } catch {
