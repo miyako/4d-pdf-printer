@@ -95,4 +95,6 @@ both printers and the app's job records. PDFs you saved are not touched.
 
 The PDF renderer bundled under `Runtime\` in the install folder uses open-source libraries
 (cairo, libgxps, libarchive, GLib, FreeType, fontconfig and others). Their licences are in
-`Runtime\notices\`.
+`Runtime\notices\`. Several are LGPL: `THIRD-PARTY-SOFTWARE.md` in this kit lists them, says where
+their source code is (the `*-source-<arch>.zip` files on the same GitHub release) and how to make
+the app use a renderer you built yourself.

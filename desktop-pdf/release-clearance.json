@@ -1,0 +1,13 @@
+{
+  "schema": "4d-pdf-printer.release-clearance",
+  "version": 1,
+  "decision": "Signed releases may bundle the renderer runtime built from the pinned renderer snapshot and vcpkg commit below, with the LGPL obligations met as listed.",
+  "renderer_snapshot": "8b34e5669bec822bb82768fd61b0483bbdd74567",
+  "vcpkg_commit": "866e9e258a76437074a5cf02d4c2d71b53bff2f8",
+  "lgpl_ports": ["libgxps", "cairo", "glib", "gettext-libintl", "libiconv"],
+  "obligations": {
+    "corresponding_source": "GenericPrintToPDF-<version>-source-<arch>.zip, attached to the same GitHub release as the binaries: the exact upstream source archives (matched by the SHA-512 recorded in each port's vcpkg.spdx.json), the vcpkg port recipes, this project's libgxps overlay patches and the renderer build scripts.",
+    "notices": "Runtime\\notices\\<port>\\copyright and vcpkg.spdx.json for every port in the target graph, plus THIRD-PARTY-SOFTWARE.md in the package and the sideload kit.",
+    "replacement": "generic-pdf configure-runtime <folder> selects a user-built runtime instead of the bundled one; see THIRD-PARTY-SOFTWARE.md. Signed DLLs inside the package are not replaced in place."
+  }
+}

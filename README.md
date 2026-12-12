@@ -32,8 +32,9 @@ The project's own code is under the [MIT License](LICENSE). Third-party componen
 their own licences: the bundled renderer libraries (libgxps, including this project's
 patches, cairo, GLib and others) are mostly LGPL; see `renderer/third-party/`,
 `printer/THIRD-PARTY-NOTICES.txt` and [the renderer dependency notes](docs/renderer/dependencies.md).
-The MIT License does not change those terms or clear the renderer's LGPL redistribution
-gate in [desktop-pdf/STORE.md](desktop-pdf/STORE.md).
+The MIT License does not change those terms. How releases meet the LGPL (source archives on
+each release, notices, using a modified renderer) is in
+[desktop-pdf/THIRD-PARTY-SOFTWARE.md](desktop-pdf/THIRD-PARTY-SOFTWARE.md).
 
 The separate [desktop integration source checkpoint](desktop-pdf/README.md)
 combines on-demand full-trust activation with fresh renderer workers and both
