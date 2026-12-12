@@ -1,6 +1,7 @@
 # Installs a signed sideload build of Generic Print to PDF for the current user.
 # Works in the inbox Windows PowerShell 5.1 and in PowerShell 7. Store installs need none of this.
-#   1. trusts the package's signing certificate (one UAC prompt, only if not yet trusted);
+#   1. trusts the package's signing certificate (one UAC prompt, only if not yet trusted;
+#      releases signed by the GitHub release workflow chain to a Microsoft root and need none);
 #   2. fetches the Microsoft VC++ desktop framework only if it is missing;
 #   3. installs or updates the package and waits for both printer queues.
 [CmdletBinding()]
@@ -38,7 +39,10 @@ $signer = $signature.SignerCertificate
 Step "Certificate $($signer.Subject) ($($signer.Thumbprint))"
 $trusted = @(Get-ChildItem Cert:\LocalMachine\TrustedPeople, Cert:\LocalMachine\Root |
     Where-Object Thumbprint -eq $signer.Thumbprint).Count -gt 0
-if ($trusted) {
+if ($signature.Status -eq 'Valid') {
+    # The signature verifies and the signer chains to a trusted root (Azure Artifact Signing releases).
+    Write-Host '    trusted by Windows (no certificate import needed)'
+} elseif ($trusted) {
     Write-Host '    already trusted'
 } else {
     if (-not $Certificate) { $Certificate = Single '*.cer' 'Certificate' }

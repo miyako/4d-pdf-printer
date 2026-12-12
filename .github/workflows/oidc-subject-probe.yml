@@ -1,0 +1,28 @@
+name: OIDC subject probe (no signing)
+
+# Prints the nonsecret GitHub OIDC claims that miyako/4d-windows-signing's policy entry for this
+# repository must match (sub, repository_id, owner ID). Dispatch from main. It never prints the
+# token and calls nothing with it: no Entra credential trusts this workflow's job_workflow_ref.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Print the claims, never the token
+        shell: bash
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api%3A%2F%2FAzureADTokenExchange" | jq -r .value)
+          payload=$(cut -d. -f2 <<<"$token" | tr '_-' '/+')
+          while (( ${#payload} % 4 )); do payload+='='; done
+          base64 -d <<<"$payload" | jq '{sub, repository, repository_id, repository_owner_id, ref, event_name, workflow_ref, job_workflow_ref}'
+          echo "Expected policy subject for release.yml on main: the sub above when ref is refs/heads/main."
