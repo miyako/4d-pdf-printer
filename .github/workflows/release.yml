@@ -6,7 +6,8 @@ name: Signed release
 #
 #   canary   Own-code-only bundle (no renderer runtime). Proves the signing path; publishes nothing.
 #   release  Full bundle with the renderer runtime, attached to a DRAFT GitHub release.
-#            Refused until the runtime is release-cleared and the repository has a LICENSE.
+#            Requires desktop-pdf/release-clearance.json and a LICENSE. Attaches the LGPL
+#            corresponding-source archive per architecture (desktop-pdf/THIRD-PARTY-SOFTWARE.md).
 #
 # The central signer accepts only this exact workflow, on main, started by workflow_dispatch, and
 # only the single file GenericPrintToPDF.msixbundle whose Publisher is the certificate subject.
@@ -115,11 +116,10 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0$ ]] || { echo "Computed version $VERSION is invalid." >&2; exit 1; }
           if [[ "$MODE" == release ]]; then
             # Release-clearance gates from desktop-pdf/STORE.md, checked before hours of native builds.
-            if grep -q 'INTERNAL-TEST-DELIVERY.txt' renderer/tools/inventory-windows.ps1; then
-              echo 'The renderer runtime is not release-cleared: inventory-windows.ps1 still marks every runtime INTERNAL-TEST-DELIVERY.' >&2
-              echo 'Complete the LGPL/notice clearance in desktop-pdf/STORE.md first, or dispatch mode=canary.' >&2
-              exit 1
-            fi
+            # The renderer marks every runtime internal-only; this record is the reviewed decision to ship it.
+            jq -e '.schema == "4d-pdf-printer.release-clearance" and .version == 1 and (.lgpl_ports | length) > 0
+                   and (.vcpkg_commit | test("^[0-9a-f]{40}$"))' desktop-pdf/release-clearance.json >/dev/null ||
+              { echo 'desktop-pdf/release-clearance.json is missing or invalid: the renderer runtime is not release-cleared.' >&2; exit 1; }
             [[ -f LICENSE ]] || { echo 'No repository LICENSE: choose one before publishing binaries (desktop-pdf/STORE.md).' >&2; exit 1; }
             if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" >/dev/null; then
               echo "Tag v$VERSION already exists; choose a higher version." >&2; exit 1
@@ -194,6 +194,13 @@ jobs:
           & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Prepare -VisualStudioVersion $env:VISUAL_STUDIO
           & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Build
           & renderer/tools/build-windows.ps1 -Architecture $env:TARGET_ARCH -Stage Test
+      - name: Collect the corresponding source (LGPL) for this runtime
+        if: env.MODE == 'release'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./desktop-pdf/tools/Collect-RuntimeSource.ps1 -RuntimeRoot "renderer/build-runtime-$env:TARGET_ARCH" `
+              -VcpkgRoot (Join-Path $PWD "renderer/build-vcpkg-$env:TARGET_ARCH") -Clearance desktop-pdf/release-clearance.json `
+              -OutputZip (Join-Path $env:RUNNER_TEMP "rel/GenericPrintToPDF-$($env:VERSION)-source-$($env:TARGET_ARCH).zip")
       - name: Make the release package with the signing publisher
         run: |
           $ErrorActionPreference = 'Stop'
@@ -201,7 +208,8 @@ jobs:
           $identity = @{ IdentityName = $env:RELEASE_IDENTITY_NAME; Publisher = $env:RELEASE_PUBLISHER
               PublisherDisplayName = $env:RELEASE_PUBLISHER_DISPLAY_NAME; Version = $env:VERSION }
           $content = if ($env:MODE -eq 'release') {
-              @{ RuntimeRoot = Join-Path $PWD "renderer/build-runtime-$env:TARGET_ARCH" }
+              @{ RuntimeRoot = Join-Path $PWD "renderer/build-runtime-$env:TARGET_ARCH"
+                 ReleaseClearance = Join-Path $PWD 'desktop-pdf/release-clearance.json' }
           } else { @{ OwnCodeOnly = $true } }
           & ./desktop-pdf/release.ps1 -Stage Package -OutputRoot "$out/release-$env:TARGET_ARCH" `
               -EngineeringPackage "$out/package/DesktopPdfIntegration.msix" @identity @content
@@ -214,6 +222,14 @@ jobs:
             ${{ runner.temp }}/rel/release-${{ matrix.arch }}/release-evidence.json
           if-no-files-found: error
           retention-days: 1
+      - name: Keep the corresponding source for the release
+        if: env.MODE == 'release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-source-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rel/GenericPrintToPDF-*-source-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 3
 
   bundle:
     name: Bundle and hand over the unsigned bundle
@@ -328,6 +344,11 @@ jobs:
               throw 'Signed bundle differs from the signing evidence.'
           }
           if ($files[0].signature.subject -cne $env:RELEASE_PUBLISHER) { throw 'Unexpected signer subject.' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: env.MODE == 'release'
+        with:
+          pattern: release-source-*
+          path: ${{ runner.temp }}/source
       - name: Verify on Windows and assemble the sideload kit
         run: |
           $ErrorActionPreference = 'Stop'
@@ -342,6 +363,12 @@ jobs:
           New-Item -ItemType Directory -Path (Split-Path $zip) | Out-Null
           Compress-Archive -Path "$kit/*" -DestinationPath $zip
           Copy-Item -LiteralPath $named -Destination (Split-Path $zip)
+          if ($env:MODE -eq 'release') {
+              # LGPL: the corresponding source travels with the binaries in the same release.
+              $sources = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'source') -Recurse -Filter '*-source-*.zip' -File)
+              if ($sources.Count -ne 2) { throw "Expected the x64 and arm64 source archives, found $($sources.Count)." }
+              $sources | Copy-Item -Destination (Split-Path $zip)
+          }
           Get-ChildItem (Split-Path $zip) | ForEach-Object {
               '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
           } | Set-Content -LiteralPath (Join-Path (Split-Path $zip) 'SHA256SUMS.txt') -Encoding ascii
@@ -374,4 +401,4 @@ jobs:
           set -euo pipefail
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "Generic Print to PDF $VERSION" \
-            --notes "Signed with Azure Artifact Signing (fourD-public). Install: unzip the sideload kit and run Install.cmd. Verify hashes with SHA256SUMS.txt. Built by run $GITHUB_RUN_ID from $GITHUB_SHA."
+            --notes "Signed with Azure Artifact Signing (fourD-public). Install: unzip the sideload kit and run Install.cmd. Verify hashes with SHA256SUMS.txt. The bundled PDF renderer uses LGPL libraries: their complete corresponding source is in the *-source-<arch>.zip assets, and THIRD-PARTY-SOFTWARE.md explains how to use a modified build. Built by run $GITHUB_RUN_ID from $GITHUB_SHA."

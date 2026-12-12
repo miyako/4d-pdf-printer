@@ -16,10 +16,21 @@ only producer of tested binaries. `release.ps1` turns its unsigned package into 
 
 ## 1. Release clearance (blocking for the Store)
 
-- [ ] Renderer runtime release-cleared: LGPL and other notice obligations met, and
-      `INTERNAL-TEST-DELIVERY.txt` no longer present in the runtime folder. `release.ps1` refuses an
-      internal runtime unless `-AllowInternalTestRuntime` is given, and `Bundle` then refuses to
-      write the `.msixupload`.
+- [x] Renderer runtime release-cleared: `release-clearance.json` records the decision for the
+      pinned renderer snapshot and vcpkg commit. The renderer still marks every runtime
+      `INTERNAL-TEST-DELIVERY.txt`; `release.ps1 -ReleaseClearance` checks the runtime against the
+      record, drops that marker from the packaged copy and adds `THIRD-PARTY-SOFTWARE.md`. Without
+      it, `release.ps1` refuses an internal runtime unless `-AllowInternalTestRuntime` is given, and
+      `Bundle` then refuses to write the `.msixupload`. LGPL obligations, met per release:
+      - corresponding source: `tools/Collect-RuntimeSource.ps1` builds
+        `GenericPrintToPDF-<version>-source-<arch>.zip` (upstream archives matched by SHA-512, vcpkg
+        recipes, libgxps overlay patches, build scripts) and the release attaches it; it fails if any
+        LGPL port lacks its source;
+      - notices: `Runtime\notices\` plus `THIRD-PARTY-SOFTWARE.md` in the package and the kit;
+      - using a modified library: the existing developer override,
+        `generic-pdf configure-runtime <folder>` (described in `THIRD-PARTY-SOFTWARE.md`). Signed
+        files inside the package are never replaced in place.
+      Changing the renderer pin or vcpkg commit means reviewing and updating `release-clearance.json`.
 - [x] Repository licence chosen: MIT for the project's own code (`LICENSE`).
 - [ ] Native runtime for each shipped architecture (`build-runtime-x64`, `build-runtime-arm64`),
       each with a passed `native-test-receipt.json`.
@@ -110,8 +121,8 @@ draft before cutting the next release. Tags cannot start a release: the central 
 manual run on main. The jobs:
 
 1. **preflight**: dispatch/ref/SHA/version checks. `release` also refuses while
-   `renderer/tools/inventory-windows.ps1` still writes `INTERNAL-TEST-DELIVERY.txt`, while there is no
-   `LICENSE`, or when the tag exists (section 1).
+   `desktop-pdf/release-clearance.json` is missing or invalid, while there is no `LICENSE`, or when
+   the tag exists (section 1).
 2. **build** (native x64 and ARM64): `build.ps1` Build + Package (CTests included), renderer runtime
    in `release` mode, then `release.ps1 -Stage Package` with Publisher set to the certificate subject
    `CN=株式会社フォーディー・ジャパン, O=株式会社フォーディー・ジャパン, L=渋谷区, S=Tokyo-to, C=JP`.

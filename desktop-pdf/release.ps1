@@ -34,7 +34,7 @@ param(
     [string]$DisplayName = 'Generic Print to PDF',
     [string]$Description = 'Virtual PDF printer: an interactive Save As queue and a silent queue for automation.',
     [string]$Version = '0.2.0.0',
-    [switch]$AllowInternalTestRuntime, [switch]$OwnCodeOnly,
+    [switch]$AllowInternalTestRuntime, [switch]$OwnCodeOnly, [string]$ReleaseClearance,
     [string[]]$ReleasePackages,
     [string]$Package, [string]$CertificateThumbprint, [string]$ExpectedPublisher
 )
@@ -223,8 +223,25 @@ try {
             $evidence.runtime = Assert-Runtime $runtime $arch
             $evidence.runtime.root = $runtime
             $internal = Test-Path -LiteralPath (Join-Path $runtime 'INTERNAL-TEST-DELIVERY.txt')
+            $cleared = $false
+            if ($ReleaseClearance) {
+                # The renderer marks every runtime internal-only; release-clearance.json records the decision
+                # that this pinned runtime may ship, with the LGPL obligations met (source, notices, replacement).
+                if ($AllowInternalTestRuntime) { throw 'Use either -ReleaseClearance or -AllowInternalTestRuntime.' }
+                $clearance = Json (Absolute $ReleaseClearance '-ReleaseClearance')
+                if ($clearance.schema -cne '4d-pdf-printer.release-clearance' -or $clearance.version -ne 1 -or
+                    $clearance.vcpkg_commit -cnotmatch '^[0-9a-f]{40}$' -or @($clearance.lgpl_ports).Count -eq 0) { throw 'Invalid -ReleaseClearance.' }
+                if (-not (Get-Content -LiteralPath (Join-Path $runtime 'build-provenance.json') -Raw).Contains($clearance.vcpkg_commit)) {
+                    throw 'Runtime was not built from the cleared vcpkg commit.'
+                }
+                foreach ($port in $clearance.lgpl_ports) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $runtime "notices/$port/copyright") -PathType Leaf)) { throw "Runtime lacks the notice for $port." }
+                }
+                $cleared = $true; $internal = $false
+                $evidence.release_clearance = [ordered]@{ path = $ReleaseClearance; sha256 = Digest $ReleaseClearance; lgpl_ports = @($clearance.lgpl_ports) }
+            }
             if ($internal -and -not $AllowInternalTestRuntime) {
-                throw 'Runtime carries INTERNAL-TEST-DELIVERY.txt (not release-cleared). Use -AllowInternalTestRuntime for sideload testing only.'
+                throw 'Runtime carries INTERNAL-TEST-DELIVERY.txt (not release-cleared). Use -ReleaseClearance, or -AllowInternalTestRuntime for sideload testing only.'
             }
         }
         $evidence.internal_test_runtime = $internal
@@ -245,6 +262,10 @@ try {
         if (Test-Path -LiteralPath (Join-Path $stagePath 'Runtime')) { throw 'Engineering package unexpectedly contains Runtime\.' }
         if (-not $OwnCodeOnly) {
             Copy-Item -LiteralPath $runtime -Destination (Join-Path $stagePath 'Runtime') -Recurse
+            if ($cleared) {
+                Remove-Item -LiteralPath (Join-Path $stagePath 'Runtime/INTERNAL-TEST-DELIVERY.txt') -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-SOFTWARE.md') -Destination (Join-Path $stagePath 'Runtime')
+            }
             if ((Assert-Runtime (Join-Path $stagePath 'Runtime') $arch).inventory -cne $evidence.runtime.inventory) { throw 'Runtime copy drifted.' }
         }
 
@@ -357,7 +378,7 @@ try {
         $kitPackage = Join-Path $out ([IO.Path]::GetFileName($signedInput))
         Copy-Item -LiteralPath $signedInput -Destination $kitPackage
         if ((Digest $kitPackage) -cne (Digest $signedInput)) { throw 'Signed package copy drifted.' }
-        foreach ($name in 'tools/Install.cmd', 'tools/Install-Sideload.ps1', 'tools/Uninstall.ps1', 'tools/VerifyInstall.ps1', 'INSTALL.md') {
+        foreach ($name in 'tools/Install.cmd', 'tools/Install-Sideload.ps1', 'tools/Uninstall.ps1', 'tools/VerifyInstall.ps1', 'INSTALL.md', 'THIRD-PARTY-SOFTWARE.md') {
             Copy-Item -LiteralPath (Join-Path $root $name) -Destination $out
         }
         $evidence.identity = [ordered]@{ name = $identity.Name; publisher = $publisherName; version = $identity.Version }
