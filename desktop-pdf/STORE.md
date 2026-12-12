@@ -20,7 +20,7 @@ only producer of tested binaries. `release.ps1` turns its unsigned package into 
       `INTERNAL-TEST-DELIVERY.txt` no longer present in the runtime folder. `release.ps1` refuses an
       internal runtime unless `-AllowInternalTestRuntime` is given, and `Bundle` then refuses to
       write the `.msixupload`.
-- [ ] Repository licence chosen (the repository has no `LICENSE` yet).
+- [x] Repository licence chosen: MIT for the project's own code (`LICENSE`).
 - [ ] Native runtime for each shipped architecture (`build-runtime-x64`, `build-runtime-arm64`),
       each with a passed `native-test-receipt.json`.
 - [ ] Privacy policy URL (the app collects nothing; Partner Center still asks for one).

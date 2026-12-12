@@ -23,8 +23,17 @@ See the [runtime runbook](docs/printer/runbook.md),
 [conditional worker interface](docs/printer/handoff.md).
 
 The independent renderer is developed separately under `renderer/` and
-`docs/renderer/`. No AGPL component or product license is selected by the printer
-prototype. Use synthetic data only in this public repository.
+`docs/renderer/`. No AGPL component is selected by the printer prototype. Use
+synthetic data only in this public repository.
+
+## License
+
+The project's own code is under the [MIT License](LICENSE). Third-party components keep
+their own licences: the bundled renderer libraries (libgxps, including this project's
+patches, cairo, GLib and others) are mostly LGPL; see `renderer/third-party/`,
+`printer/THIRD-PARTY-NOTICES.txt` and [the renderer dependency notes](docs/renderer/dependencies.md).
+The MIT License does not change those terms or clear the renderer's LGPL redistribution
+gate in [desktop-pdf/STORE.md](desktop-pdf/STORE.md).
 
 The separate [desktop integration source checkpoint](desktop-pdf/README.md)
 combines on-demand full-trust activation with fresh renderer workers and both
