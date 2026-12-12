@@ -20,14 +20,22 @@ on:
         options: [canary, release]
         default: canary
         required: true
+      bump:
+        description: Next version after the latest v*.*.*.0 tag (the first release is 0.2.0)
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+        required: true
       version:
-        description: Package version major.minor.build.0 (higher than every earlier release)
+        description: Optional override, major.minor.build (leave empty to use bump)
         type: string
-        required: true
+        required: false
+        default: ''
       expected_sha:
-        description: Approved 40-hex commit on main that this run must build
+        description: Optional safety check; leave empty to build the current head of main
         type: string
-        required: true
+        required: false
+        default: ''
 
 permissions: {}
 
@@ -61,24 +69,50 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
       - name: Check dispatch, source, version and clearance
         id: gate
         shell: bash
         env:
           MODE: ${{ inputs.mode }}
-          VERSION: ${{ inputs.version }}
+          BUMP: ${{ inputs.bump }}
+          OVERRIDE: ${{ inputs.version }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]] ||
             { echo 'Dispatch this workflow manually from main; the central signer refuses anything else.' >&2; exit 1; }
-          [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'expected_sha must be 40 hex digits.' >&2; exit 1; }
-          [[ "$(git rev-parse HEAD)" == "${EXPECTED_SHA,,}" && "$GITHUB_SHA" == "${EXPECTED_SHA,,}" ]] ||
-            { echo 'main moved: the checked-out commit is not expected_sha. STOP and re-approve.' >&2; exit 1; }
-          [[ "$VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0$ ]] ||
-            { echo 'version must be major.minor.build.0 (the Store reserves the revision field).' >&2; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo 'Checkout is not the dispatched commit.' >&2; exit 1; }
+          if [[ -n "$EXPECTED_SHA" ]]; then
+            [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ && "$GITHUB_SHA" == "${EXPECTED_SHA,,}" ]] ||
+              { echo "main is at $GITHUB_SHA, not the expected_sha you entered." >&2; exit 1; }
+          fi
           [[ "$MODE" == canary || "$MODE" == release ]] || { echo 'Unknown mode.' >&2; exit 1; }
+          # Latest released version from tags v<major>.<minor>.<build>.0 (MSIX needs four parts;
+          # the Store reserves the last one, so it is always 0).
+          latest=$(git tag --list 'v*' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)\.0$/\1/p' | sort -V | tail -n1)
+          if [[ -n "$OVERRIDE" ]]; then
+            [[ "$OVERRIDE" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(\.0)?$ ]] ||
+              { echo 'version must be major.minor.build, for example 0.3.1.' >&2; exit 1; }
+            next=$OVERRIDE; [[ "$next" =~ \.[0-9]+\.[0-9]+\.0$ && "$next" == *.*.*.* ]] && next=${next%.0}
+            if [[ -n "$latest" && "$(printf '%s\n%s\n' "$latest" "$next" | sort -V | tail -n1)" != "$next" || "$next" == "$latest" ]]; then
+              echo "version $next must be higher than the latest release $latest." >&2; exit 1
+            fi
+          elif [[ -z "$latest" ]]; then
+            next=0.2.0
+          else
+            IFS=. read -r major minor build <<<"$latest"
+            case "$BUMP" in
+              major) next="$((major + 1)).0.0" ;;
+              minor) next="$major.$((minor + 1)).0" ;;
+              *) next="$major.$minor.$((build + 1))" ;;
+            esac
+          fi
+          VERSION="$next.0"
+          echo "Latest release: ${latest:-none}. This run: $VERSION ($MODE) from $GITHUB_SHA." | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0$ ]] || { echo "Computed version $VERSION is invalid." >&2; exit 1; }
           if [[ "$MODE" == release ]]; then
             # Release-clearance gates from desktop-pdf/STORE.md, checked before hours of native builds.
             if grep -q 'INTERNAL-TEST-DELIVERY.txt' renderer/tools/inventory-windows.ps1; then

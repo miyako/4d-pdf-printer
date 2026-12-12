@@ -101,9 +101,13 @@ Identity Verification Root Certificate Authority 2020*, which Windows already tr
 | `canary` | Own code only, no `Runtime\` (cannot render PDFs) | Workflow artifact `signed-release-canary`; nothing published |
 | `release` | Full bundle with the renderer runtime | Draft GitHub release `v<version>`; publish it by hand after a device check |
 
-Run it from **main** only (*Actions > Signed release > Run workflow*), with `version`
-(`major.minor.build.0`, higher than every earlier release) and `expected_sha` (the exact main commit
-you approve; the run stops if main moved). The jobs:
+Run it from **main** only (*Actions > Signed release > Run workflow*). Pick `mode` and `bump`
+(`patch`, `minor` or `major`); nothing else is needed. The version is the latest `v<major>.<minor>.<build>.0`
+tag plus the bump (the first release is `0.2.0.0`); the run summary shows it. `version` optionally
+overrides it with a higher `major.minor.build`, and `expected_sha` optionally makes the run stop if main
+is not that commit. A draft release creates its tag only when you publish it, so publish or delete a
+draft before cutting the next release. Tags cannot start a release: the central signer accepts only a
+manual run on main. The jobs:
 
 1. **preflight**: dispatch/ref/SHA/version checks. `release` also refuses while
    `renderer/tools/inventory-windows.ps1` still writes `INTERNAL-TEST-DELIVERY.txt`, while there is no
