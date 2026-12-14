@@ -25,6 +25,9 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         init_apartment(apartment_type::multi_threaded);
+        // An unpackaged process must not acquire another package's application data.
+        Reject([] { (void)Root().get(); });
+        Reject([] { (void)activation::JournalCache(); });
         tests::JournalChecks();
         tests::ReportChecks();
         tests::NativeJournalChecks();

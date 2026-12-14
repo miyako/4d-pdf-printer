@@ -71,7 +71,29 @@ def bundled(path, raw):
     return raw
 
 
+def package_cache(path, raw):
+    if path == "desktop-pdf/Job.h":
+        old = (b'    auto package = Windows::ApplicationModel::Package::Current().Id();\n'
+               b'    Require(package.Name() == L"Miyako.DesktopPdfIntegration" &&\n'
+               b'        package.Publisher() == L"CN=DesktopPdfPrototypeDev", "integration package identity");\n')
+        new = b'    // Windows scopes ApplicationData to the calling package, including release identities.\n'
+        assert raw.count(old) == 1
+        raw = raw.replace(old, new, 1)
+    return raw
+
+
 class Source(unittest.TestCase):
+    def test_package_cache_uses_calling_package_identity(self):
+        job = (ROOT / "desktop-pdf/Job.h").read_text()
+        journal = (ROOT / "desktop-pdf/ActivationJournalReport.h").read_text()
+        root = job.split("inline IAsyncOperation<StorageFolder> Root() {", 1)[1].split("\n}", 1)[0]
+        cache = journal.split("inline StorageFolder JournalCache() {", 1)[1].split("\n}", 1)[0]
+        for body in (root, cache):
+            self.assertIn("ApplicationData::Current().LocalCacheFolder()", body)
+            self.assertNotIn("Package::Current", body)
+            self.assertNotIn("DesktopPdfPrototypeDev", body)
+            self.assertNotIn("Miyako.DesktopPdfIntegration", body)
+
     def test_scoped_build_profile_is_not_full_suite(self):
         helper = (ROOT / "desktop-pdf/build.ps1").read_text()
         checks = (ROOT / "desktop-pdf/BuildValidation.ps1").read_text()
@@ -202,7 +224,8 @@ public:
                      "desktop-pdf/WorkerProcess.cpp", "desktop-pdf/WorkerProcess.h", "desktop-pdf/Job.h",
                      "printer/package/DiagnosticPdc.xml", "desktop-pdf/package/Strings/en-US/Resources.resw"):
             with self.subTest(path=path):
-                self.assertEqual((ROOT / path).read_bytes(), bundled(path, renamed(original(INTEGRATION_BASELINE, path))))
+                self.assertEqual((ROOT / path).read_bytes(),
+                                 package_cache(path, bundled(path, renamed(original(INTEGRATION_BASELINE, path)))))
         helper = (ROOT / "desktop-pdf/HostArguments.h").read_text()
         self.assertIn('L"/InvokerPRAID: SaveAs --mode Silent --job "', helper)
         self.assertIn("return ParseActivation(raw.substr(owner.size()));", helper)
@@ -462,8 +485,6 @@ public:
         for forbidden in ("DeleteFile", "MoveFileEx", "REPLACE_EXISTING", "FileIO::", "SetSecurity"):
             self.assertNotIn(forbidden, backend)
         self.assertIn('L"\\\\DesktopPdfJournal-"', backend)
-        for guard in ('L"Miyako.DesktopPdfIntegration"', 'L"CN=DesktopPdfPrototypeDev"'):
-            self.assertIn(guard, backend)
         self.assertIn("PRIVATE OneCore", (ROOT / "desktop-pdf/CMakeLists.txt").read_text())
         self.assertIn("else result.secondaryCloseError = closeError;", backend)
         self.assertIn("ReportFailures(result,", trace)

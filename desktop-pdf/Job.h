@@ -73,9 +73,7 @@ inline void Failure(wchar_t const* stage, hresult code) noexcept {
 #endif
 }
 inline IAsyncOperation<StorageFolder> Root() {
-    auto package = Windows::ApplicationModel::Package::Current().Id();
-    Require(package.Name() == L"Miyako.DesktopPdfIntegration" &&
-        package.Publisher() == L"CN=DesktopPdfPrototypeDev", "integration package identity");
+    // Windows scopes ApplicationData to the calling package, including release identities.
     co_return co_await ApplicationData::Current().LocalCacheFolder().CreateFolderAsync(
         L"DesktopPdf", CreationCollisionOption::OpenIfExists);
 }

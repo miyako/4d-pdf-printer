@@ -38,9 +38,6 @@ template<typename Backend> ReportResult PublishTerminal(Backend& backend, std::s
 
 namespace pdf::activation {
 inline StorageFolder JournalCache() {
-    auto package = Windows::ApplicationModel::Package::Current().Id();
-    Require(package.Name() == L"Miyako.DesktopPdfIntegration" &&
-        package.Publisher() == L"CN=DesktopPdfPrototypeDev", "integration package identity");
     return ApplicationData::Current().LocalCacheFolder();
 }
 inline std::wstring TerminalCachePath() {
