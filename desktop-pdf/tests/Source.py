@@ -2,6 +2,7 @@
 from pathlib import Path
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -87,6 +88,53 @@ def package_cache(path, raw):
 
 
 class Source(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_install_verifier_selects_release_or_explicit_package(self):
+        executable = shutil.which("pwsh")
+        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
+        verifier = ROOT / "desktop-pdf/tools/VerifyInstall.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Config").mkdir()
+            (root / "Config/IntegrationPdc.xml").write_text(
+                '<root xmlns:p="urn:test"><Page p:psftype="Feature">'
+                '<Option p:psftype="Option"/></Page></root>'
+            )
+            for release_count, dev_count, explicit, selected, expected_exit in (
+                (1, 1, "", "FourDJapan.GenericPrintToPDF", 1),
+                (0, 1, "", "Miyako.DesktopPdfIntegration", 1),
+                (1, 1, "Miyako.DesktopPdfIntegration", "Miyako.DesktopPdfIntegration", 1),
+                (2, 1, "", "FourDJapan.GenericPrintToPDF", 2),
+                (0, 0, "", "Miyako.DesktopPdfIntegration", 2),
+            ):
+                script = f"""
+function Get-AppxPackage {{
+    param([string]$Name)
+    $count = if ($Name -eq 'FourDJapan.GenericPrintToPDF') {{ {release_count} }} else {{ {dev_count} }}
+    for ($i = 0; $i -lt $count; $i++) {{
+        [pscustomobject]@{{ Name=$Name; PackageFullName="$Name-full"; PackageFamilyName="$Name-family";
+            InstallLocation='{str(root).replace("'", "''")}'; Status='Ok' }}
+    }}
+}}
+function Get-Printer {{ }}
+$params = @{{}}
+if ('{explicit}') {{ $params.PackageName = '{explicit}' }}
+& '{str(verifier).replace("'", "''")}' @params
+exit $LASTEXITCODE
+"""
+                encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+                result = subprocess.run(
+                    [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+                )
+                with self.subTest(release_count=release_count, dev_count=dev_count, explicit=explicit):
+                    self.assertEqual(result.returncode, expected_exit, result.stderr)
+                    output = json.loads(result.stdout)
+                    if expected_exit == 1:
+                        self.assertEqual(output["checks"][0]["detail"], f"{selected}-full status Ok")
+                    else:
+                        self.assertIn(f"Expected exactly one installed {selected}", output["error"])
+
     @unittest.skipUnless(os.name == "nt", "requires Windows command processor")
     def test_sideload_wrapper_module_paths_and_exit_status(self):
         executable = shutil.which("pwsh")

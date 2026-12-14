@@ -82,8 +82,13 @@ repository). It changes nothing and prints JSON; exit 0 means every check passed
 queues exist, that Windows applied the app's printer capabilities (A4, portrait, 300 dpi, colour),
 and that the bundled PDF renderer is present.
 
+The verifier selects the release package when installed, otherwise the development package.
+To check a specific package when both are installed, pass `-PackageName` followed by its identity
+name, for example `-PackageName Miyako.DesktopPdfIntegration`.
+
 If a queue offers 600 dpi or dozens of paper sizes, Windows created it without the app's
-capabilities. Uninstall and install again.
+capabilities. Removing the package also removes its job records and other app data; back up any data
+you need before uninstalling and reinstalling.
 
 ## Uninstall
 

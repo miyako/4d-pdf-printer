@@ -583,6 +583,10 @@ observed to create the Save As queue without applying the app PDC, leaving the
 class driver's stock capabilities (84 media sizes, 600 dpi). A remove and re-add of
 the package fixed that queue.
 
+The verifier selects the release identity when installed and otherwise the development
+identity. Pass `-PackageName Miyako.DesktopPdfIntegration` to select the development
+package explicitly when both are installed.
+
 A package remove/re-add also wipes `LocalCache`, including `runtime.json`. Engineering
 packages (no bundled runtime) then need `IntegrationClient.exe configure-runtime <root>`
 again before printing, or jobs fail at stage `runtime` with `0x80070002`. Release packages

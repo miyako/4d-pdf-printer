@@ -1,11 +1,11 @@
 #Requires -Version 7.4
-# Read-only post-install check for the installed Miyako.DesktopPdfIntegration package.
+# Read-only post-install check for the installed release or development package.
 # It changes nothing: no package, queue, registry, PrintTicket or LocalCache writes.
 # Exit 0 = every check passed; 1 = at least one check failed; 2 = could not run.
 # Windows can create a virtual queue without applying the app PDC; the queue then shows
 # the class driver's stock capabilities (e.g. 600 dpi, 84 media sizes) instead of ours.
 [CmdletBinding()]
-param([string]$PackageName = 'Miyako.DesktopPdfIntegration')
+param([string]$PackageName)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -26,7 +26,16 @@ function OptionsByFeature([xml]$Document) {
 }
 
 try {
-    $package = @(Get-AppxPackage -Name $PackageName)
+    if ($PackageName) {
+        $package = @(Get-AppxPackage -Name $PackageName)
+    } else {
+        $PackageName = 'FourDJapan.GenericPrintToPDF'
+        $package = @(Get-AppxPackage -Name $PackageName)
+        if ($package.Count -eq 0) {
+            $PackageName = 'Miyako.DesktopPdfIntegration'
+            $package = @(Get-AppxPackage -Name $PackageName)
+        }
+    }
     if ($package.Count -ne 1) { throw "Expected exactly one installed $PackageName, found $($package.Count)." }
     $package = $package[0]
     Check 'package' ($package.Status.ToString() -ceq 'Ok') "$($package.PackageFullName) status $($package.Status)"
