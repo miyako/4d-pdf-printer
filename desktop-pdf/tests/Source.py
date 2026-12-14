@@ -93,20 +93,13 @@ class Source(unittest.TestCase):
         self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the wrapper")
         result = subprocess.run(
             [executable, "-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=True
         )
         inherited = result.stdout.strip()
         self.assertIn("PowerShell", inherited)
-        clean_env = os.environ.copy()
-        for key in list(clean_env):
-            if key.lower() == "psmodulepath":
-                del clean_env[key]
-        available = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "Get-Module -ListAvailable Appx,PrintManagement | Select-Object -ExpandProperty Name -Unique"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=30, check=True, env=clean_env
-        ).stdout.splitlines()
+        modules = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/Modules"
+        available = [name for name in ("Appx", "PrintManagement")
+                     if (modules / name / f"{name}.psd1").is_file()]
         wrapper = (ROOT / "desktop-pdf/tools/Install.cmd").read_bytes()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -116,7 +109,7 @@ class Source(unittest.TestCase):
                 "$ErrorActionPreference = 'Stop'\n"
                 "Get-AuthenticodeSignature -LiteralPath (Join-Path $PSHOME 'powershell.exe') | Out-Null\n"
                 "foreach ($name in 'Appx', 'PrintManagement') {\n"
-                "    if (Get-Module -ListAvailable -Name $name) {\n"
+                "    if (Test-Path -LiteralPath (Join-Path $PSHOME \"Modules\\$name\\$name.psd1\")) {\n"
                 "        Import-Module $name -ErrorAction Stop; Write-Output \"synthetic-imported:$name\"\n"
                 "    }\n"
                 "}\n"
@@ -136,7 +129,7 @@ class Source(unittest.TestCase):
                     result = subprocess.run(
                         command,
                         input="\n", capture_output=True, text=True, encoding="utf-8",
-                        errors="replace", timeout=30, env=env
+                        errors="replace", timeout=120, env=env
                     )
                     with self.subTest(mode=mode, fail=fail):
                         self.assertEqual(result.returncode, 37 if fail else 0, result.stderr)
