@@ -95,7 +95,7 @@ foreach ($queue in $queues) { Write-Host "    $($queue.Name)" }
 if ($queues.Count -lt 2) { throw "Only $($queues.Count) of 2 queues appeared within $QueueTimeoutSeconds s; sign out and in, then run VerifyInstall.ps1." }
 
 $verify = Join-Path $PSScriptRoot 'VerifyInstall.ps1'
-$pwsh = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue
+$pwsh = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if ((Test-Path -LiteralPath $verify) -and $pwsh) {
     Step 'Verifying'
     & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $verify -PackageName $installed.Name

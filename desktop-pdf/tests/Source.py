@@ -1,8 +1,12 @@
 """Source/provenance checks only. Does not execute or emulate Windows APIs."""
 from pathlib import Path
+import base64
 import hashlib
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -83,6 +87,44 @@ def package_cache(path, raw):
 
 
 class Source(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_sideload_verifier_with_multiple_pwsh_matches(self):
+        executable = shutil.which("pwsh")
+        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        footer = "$pwsh = Get-Command pwsh" + installer.split("$pwsh = Get-Command pwsh", 1)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            verify = Path(directory) / "VerifyInstall.ps1"
+            for exit_code in (0, 7):
+                verify.write_text(
+                    f"param([string]$PackageName)\nWrite-Output \"verified:$PackageName\"\nexit {exit_code}\n"
+                )
+                for count in (0, 1, 2):
+                    if exit_code and count == 0:
+                        continue
+                    script = f"""
+$ErrorActionPreference = 'Stop'
+$verify = '{str(verify).replace("'", "''")}'
+$installed = [pscustomobject]@{{ Name = 'Test.Package' }}
+function Step([string]$Text) {{ Write-Output "step:$Text" }}
+function Get-Command {{
+    param($Name, $CommandType, $ErrorAction)
+    if ({count} -ge 1) {{ [pscustomobject]@{{ Source = '{executable.replace("'", "''")}' }} }}
+    if ({count} -ge 2) {{ [pscustomobject]@{{ Source = 'not-an-executable' }} }}
+}}
+{footer}
+"""
+                    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+                    result = subprocess.run(
+                        [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+                    )
+                    with self.subTest(matches=count, verifier_exit=exit_code):
+                        self.assertEqual(result.returncode == 0, not (count and exit_code), result.stderr)
+                        self.assertEqual("verified:Test.Package" in result.stdout, count > 0)
+                        if count and exit_code:
+                            self.assertIn("VerifyInstall reported a problem", result.stderr)
+
     def test_package_cache_uses_calling_package_identity(self):
         job = (ROOT / "desktop-pdf/Job.h").read_text()
         journal = (ROOT / "desktop-pdf/ActivationJournalReport.h").read_text()
