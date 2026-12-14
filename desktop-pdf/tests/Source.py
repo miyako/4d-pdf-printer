@@ -89,9 +89,8 @@ def package_cache(path, raw):
 
 class Source(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
-    def test_install_verifier_rejects_missing_pdc_change_id(self):
-        executable = shutil.which("pwsh")
-        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
+    def test_install_verifier_warning_and_fatal_checks(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
         verifier = ROOT / "desktop-pdf/tools/VerifyInstall.ps1"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -102,35 +101,73 @@ class Source(unittest.TestCase):
                 '<Option p:psftype="Option" p:default="true"/></Page></root>'
             )
             (root / "Runtime/runtime-imports.json").write_text("{}")
+            (root / "Runtime/native-test-receipt.json").write_text("{}")
+            (root / "Runtime/build-provenance.json").write_text("{}")
             (root / "Runtime/pdf-render-worker.exe").touch()
-            for marker, expected in (
-                ("$null", False), ("''", False), ("'V4_No_ChangeID_Present'", False),
-                ("'v4_no_changeid_present'", False), ("1664389292", True),
+            for case, marker, expected_exit, warnings in (
+                ("normal", "1664389292", 0, False),
+                ("save-marker", "$null", 0, True),
+                ("save-marker", "''", 0, True),
+                ("save-marker", "'V4_No_ChangeID_Present'", 0, True),
+                ("save-marker", "'v4_no_changeid_present'", 0, True),
+                ("silent-marker", "'V4_No_ChangeID_Present'", 1, False),
+                ("saveas-capability", "1664389292", 0, True),
+                ("saveas-default", "1664389292", 0, True),
+                ("silent-capability", "1664389292", 1, False),
+                ("silent-default", "1664389292", 1, False),
+                ("missing-save", "1664389292", 1, False),
+                ("missing-silent", "1664389292", 1, False),
+                ("bad-package", "1664389292", 1, False),
+                ("bad-runtime", "1664389292", 1, False),
+                ("bad-override", "1664389292", 1, False),
             ):
+                runtime_worker = root / "Runtime/pdf-render-worker.exe"
+                if case == "bad-runtime":
+                    runtime_worker.unlink(missing_ok=True)
+                else:
+                    runtime_worker.touch()
+                override = root / "Packages/FourDJapan.GenericPrintToPDF-family/LocalCache/DesktopPdf/runtime.json"
+                if case == "bad-override":
+                    override.parent.mkdir(parents=True, exist_ok=True)
+                    (root / "InvalidRuntime").mkdir(exist_ok=True)
+                    override.write_text(json.dumps({"root": str(root / "InvalidRuntime")}))
+                else:
+                    override.unlink(missing_ok=True)
                 script = f"""
+$env:LOCALAPPDATA = '{str(root).replace("'", "''")}'
+$global:case = '{case}'
 $global:mockMarker = {marker}
 function Get-AppxPackage {{
     param([string]$Name)
+    $status = if ($global:case -eq 'bad-package') {{ 'Error' }} else {{ 'Ok' }}
     [pscustomobject]@{{ Name=$Name; PackageFullName="$Name-full"; PackageFamilyName="$Name-family";
-        InstallLocation='{str(root).replace("'", "''")}'; Status='Ok' }}
+        InstallLocation='{str(root).replace("'", "''")}'; Status=$status }}
 }}
 function Get-Printer {{
-    [pscustomobject]@{{ Name='Silent'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:silent_test' }}
-    [pscustomobject]@{{ Name='SaveAs'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:save-as_test' }}
+    if ($global:case -ne 'missing-silent') {{
+        [pscustomobject]@{{ Name='Silent'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:silent_test' }}
+    }}
+    if ($global:case -ne 'missing-save') {{
+        [pscustomobject]@{{ Name='SaveAs'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:save-as_test' }}
+    }}
 }}
 function Get-Item {{
     param($LiteralPath)
-    $sub = [pscustomobject]@{{}}
-    $sub | Add-Member ScriptMethod GetValue {{ param($name) $global:mockMarker }}
+    $marker = if (($global:case -eq 'save-marker' -and $LiteralPath -like '*:SaveAs') -or
+        ($global:case -eq 'silent-marker' -and $LiteralPath -like '*:Silent')) {{ $global:mockMarker }} else {{ 1664389292 }}
+    $sub = [pscustomobject]@{{ marker = $marker }}
+    $sub | Add-Member ScriptMethod GetValue {{ param($name) $this.marker }}
     $key = [pscustomobject]@{{ sub = $sub }}
     $key | Add-Member ScriptMethod OpenSubKey {{ param($name) $this.sub }}
     $key
 }}
 function Get-PrintConfiguration {{
     param($PrinterName)
+    $cap = if ($global:case -eq "$($PrinterName.ToLower())-capability") {{ 'Other' }} else {{ 'Option' }}
+    $ticket = if ($global:case -eq "$($PrinterName.ToLower())-default") {{ 'Other' }} else {{ 'Option' }}
     [pscustomobject]@{{
-        PrintCapabilitiesXML='<root><Feature name="x:Page"><Option name="x:Option"/></Feature></root>'
-        PrintTicketXML='<root><Feature name="x:Page"><Option name="x:Option"/></Feature></root>'
+        PrintCapabilitiesXML="<root><Feature name='x:Page'><Option name='x:$cap'/></Feature></root>"
+        PrintTicketXML="<root><Feature name='x:Page'><Option name='x:$ticket'/></Feature></root>"
     }}
 }}
 & '{str(verifier).replace("'", "''")}'
@@ -141,12 +178,15 @@ exit $LASTEXITCODE
                     [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
                 )
-                with self.subTest(marker=marker):
-                    self.assertEqual(result.returncode, 0 if expected else 1, result.stderr + result.stdout)
+                with self.subTest(case=case, marker=marker):
+                    self.assertEqual(result.returncode, expected_exit, result.stderr + result.stdout)
                     output = json.loads(result.stdout)
-                    checks = [check for check in output["checks"] if check["check"].endswith("PDC change ID present")]
-                    self.assertEqual(len(checks), 2)
-                    self.assertEqual([check["ok"] for check in checks], [expected, expected])
+                    self.assertEqual(output["ok"], expected_exit == 0)
+                    self.assertEqual(output["warnings"], warnings)
+                    if case.endswith("-marker"):
+                        checks = [check for check in output["checks"] if not check["ok"]]
+                        self.assertEqual(len(checks), 1)
+                        self.assertEqual(checks[0]["severity"], "warning" if warnings else "error")
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_install_verifier_selects_release_or_explicit_package(self):
@@ -246,30 +286,33 @@ exit $LASTEXITCODE
                             self.assertIn(f"synthetic-imported:{name.strip()}", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
-    def test_sideload_verifier_with_multiple_pwsh_matches(self):
-        executable = shutil.which("pwsh")
-        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
+    def test_sideload_requires_and_reports_verifier(self):
+        windows_ps = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh, "PowerShell 7 is required to test both installer hosts")
         installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
-        footer = "$pwsh = Get-Command pwsh" + installer.split("$pwsh = Get-Command pwsh", 1)[1]
+        footer = installer.split("$verify = Join-Path $PSScriptRoot 'VerifyInstall.ps1'", 1)[1]
         with tempfile.TemporaryDirectory() as directory:
             verify = Path(directory) / "VerifyInstall.ps1"
-            for exit_code in (0, 7):
-                verify.write_text(
-                    f"param([string]$PackageName)\nWrite-Output \"verified:$PackageName\"\nexit {exit_code}\n"
-                )
-                for count in (0, 1, 2):
-                    if exit_code and count == 0:
-                        continue
+            for case, report, exit_code, succeeds in (
+                ("ok", '{"ok":true,"warnings":false}', 0, True),
+                ("warning", '{"ok":true,"warnings":true}', 0, True),
+                ("fatal", '{"ok":false,"warnings":false}', 7, False),
+                ("malformed", '{"ok":true}', 0, False),
+                ("missing", "", 0, False),
+            ):
+                if case == "missing":
+                    verify.unlink(missing_ok=True)
+                else:
+                    verify.write_text(
+                        f"param([string]$PackageName)\nWrite-Output '{report}'\nexit {exit_code}\n"
+                    )
+                for executable in (windows_ps, pwsh):
                     script = f"""
 $ErrorActionPreference = 'Stop'
 $verify = '{str(verify).replace("'", "''")}'
 $installed = [pscustomobject]@{{ Name = 'Test.Package' }}
 function Step([string]$Text) {{ Write-Output "step:$Text" }}
-function Get-Command {{
-    param($Name, $CommandType, $ErrorAction)
-    if ({count} -ge 1) {{ [pscustomobject]@{{ Source = '{executable.replace("'", "''")}' }} }}
-    if ({count} -ge 2) {{ [pscustomobject]@{{ Source = 'not-an-executable' }} }}
-}}
 {footer}
 """
                     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
@@ -277,10 +320,10 @@ function Get-Command {{
                         [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
                     )
-                    with self.subTest(matches=count, verifier_exit=exit_code):
-                        self.assertEqual(result.returncode == 0, not (count and exit_code), result.stderr)
-                        self.assertEqual("verified:Test.Package" in result.stdout, count > 0)
-                        if count and exit_code:
+                    with self.subTest(case=case, executable=executable):
+                        self.assertEqual(result.returncode == 0, succeeds, result.stderr + result.stdout)
+                        self.assertEqual("may be 600 dpi" in result.stdout + result.stderr, case == "warning")
+                        if case == "fatal":
                             self.assertIn("VerifyInstall reported a problem", result.stderr)
 
     def test_package_cache_uses_calling_package_identity(self):

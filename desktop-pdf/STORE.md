@@ -91,8 +91,9 @@ publisher (`CN=<GUID>`), then install it with the sideload kit:
 `SignCopy` also writes the public `.cer`, `Install.cmd`, `Install-Sideload.ps1`, `Uninstall.ps1`,
 `VerifyInstall.ps1` and `INSTALL.md`, so the folder can be zipped as a sideload release.
 
-Check: both queues with the new names, `VerifyInstall.ps1` exit 0 (bundled runtime, PDC applied),
-a Save As print from Notepad, and a silent print through `generic-pdf`. Uninstall before installing
+Check: both queues with the new names, `VerifyInstall.ps1` exit 0, and inspect its warnings (a
+Save As capability mismatch is permitted but does not validate its advertised options), a Save As
+print from Notepad, and a silent print through `generic-pdf`. Uninstall before installing
 the Store build: a sideloaded and a Store package with the same identity conflict.
 
 The development identity (`Miyako.DesktopPdfIntegration`, `CN=DesktopPdfPrototypeDev`) is the

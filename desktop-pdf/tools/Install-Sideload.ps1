@@ -95,10 +95,17 @@ foreach ($queue in $queues) { Write-Host "    $($queue.Name)" }
 if ($queues.Count -lt 2) { throw "Only $($queues.Count) of 2 queues appeared within $QueueTimeoutSeconds s; sign out and in, then run VerifyInstall.ps1." }
 
 $verify = Join-Path $PSScriptRoot 'VerifyInstall.ps1'
-$pwsh = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ((Test-Path -LiteralPath $verify) -and $pwsh) {
-    Step 'Verifying'
-    & $pwsh.Source -NoProfile -ExecutionPolicy Bypass -File $verify -PackageName $installed.Name
-    if ($LASTEXITCODE -ne 0) { throw "VerifyInstall reported a problem (exit $LASTEXITCODE)." }
+if (-not (Test-Path -LiteralPath $verify -PathType Leaf)) { throw 'VerifyInstall.ps1 is required to verify the installation.' }
+Step 'Verifying'
+$report = & $verify -PackageName $installed.Name
+$verifyExit = $LASTEXITCODE
+$report | ForEach-Object { Write-Host $_ }
+if ($verifyExit -ne 0) { throw "VerifyInstall reported a problem (exit $verifyExit)." }
+$verification = ($report -join "`n") | ConvertFrom-Json
+if (-not $verification.ok -or $null -eq $verification.warnings) {
+    throw 'VerifyInstall returned an invalid success report.'
+}
+if ($verification.warnings) {
+    Write-Warning 'Save As printer capability checks did not all pass. Its default may be 600 dpi instead of 300 dpi; Windows may silently substitute selected settings. Other advertised options are not fully validated.'
 }
 Step 'Done. Print to "Generic Print to PDF" to choose a file name; use generic-pdf.exe with the (Silent) queue for automation.'

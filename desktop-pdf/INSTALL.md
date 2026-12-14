@@ -32,7 +32,13 @@ app with its dependencies and adds both printers within a few seconds. Updates a
      signed with a development certificate include a `.cer`, which it trusts (one UAC prompt);
    - downloads the Microsoft Visual C++ runtime framework only if it is missing;
    - installs or updates the package for your user account;
-   - waits for both printers to appear and, if PowerShell 7 is installed, runs `VerifyInstall.ps1`.
+   - waits for both printers and runs `VerifyInstall.ps1`. Missing queues, package or runtime
+     problems, and Silent printer capability mismatches fail installation verification.
+
+The installer may finish with a **Save As printer capability warning**. Windows may offer different
+settings, with a default of 600 dpi instead of 300 dpi, and may silently substitute selected
+settings. Not all advertised options have been validated; check the resulting PDF when these
+settings matter. The warning does not mean the Silent printer passed with mismatched capabilities.
 
 Advanced: `powershell -ExecutionPolicy Bypass -File Install-Sideload.ps1 -Package <file> -Certificate <file.cer>`.
 
@@ -77,11 +83,12 @@ generic-pdf wait $reg.id
 
 ## Check an installation
 
-With PowerShell 7: `pwsh -File VerifyInstall.ps1` (in the release folder, or `desktop-pdf\tools` in the
-repository). It changes nothing and prints JSON; exit 0 means every check passed. It checks both
-queues, their change IDs, reported capabilities and defaults (A4, portrait, 300 dpi, colour),
-and the bundled PDF renderer. A missing change ID fails the check even if capabilities match;
-see the individual JSON checks for the reported capabilities.
+Run `powershell -File VerifyInstall.ps1` (in the release folder, or `desktop-pdf\tools` in the
+repository). It changes nothing and prints JSON. Exit 0 means no fatal checks failed; inspect
+`warnings` and the individual checks because Save As capability or change-ID mismatches are warnings.
+Exit 1 means a fatal check failed; exit 2 means verification could not run. It checks both queues,
+their change IDs, reported capabilities and defaults (A4, portrait, 300 dpi, colour), and the
+presence of required runtime files. A missing change ID can be reported even if capabilities match.
 
 The verifier selects the release package when installed, otherwise the development package.
 To check a specific package when both are installed, pass `-PackageName` followed by its identity
