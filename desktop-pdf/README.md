@@ -572,8 +572,8 @@ broader PrintTicket/layout/copies semantics are not claimed verified by this sli
 
 `pwsh -NoProfile -File desktop-pdf\tools\VerifyInstall.ps1` checks the installed
 package without changing anything: package status `Ok`; exactly one queue per
-`desktop-pdf:silent` / `desktop-pdf:save-as` port; `V4_PDC_ChangeID` present in
-the queue's `PrinterDriverData` (the app PDC was applied); queue capabilities and
+`desktop-pdf:silent` / `desktop-pdf:save-as` port; a nonempty `V4_PDC_ChangeID`
+other than `V4_No_ChangeID_Present` in the queue's `PrinterDriverData`; queue capabilities and
 default ticket equal the installed `Config\IntegrationPdc.xml`; and a renderer runtime
 exists: either a `runtime.json` override with an existing root, or the bundled
 `<InstallLocation>\Runtime` (`runtime-imports.json` and `pdf-render-worker.exe`). It prints
@@ -582,6 +582,10 @@ failed) or 2 (could not run). Run it after every install: Windows has been
 observed to create the Save As queue without applying the app PDC, leaving the
 class driver's stock capabilities (84 media sizes, 600 dpi). A remove and re-add of
 the package fixed that queue.
+
+The change-ID check is conservative: Windows can report `V4_No_ChangeID_Present`
+even when the queue's capabilities match the app PDC. In that case the check fails;
+the separate capability and default-ticket checks show what the queue actually reports.
 
 The verifier selects the release identity when installed and otherwise the development
 identity. Pass `-PackageName Miyako.DesktopPdfIntegration` to select the development

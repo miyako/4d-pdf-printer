@@ -78,9 +78,10 @@ generic-pdf wait $reg.id
 ## Check an installation
 
 With PowerShell 7: `pwsh -File VerifyInstall.ps1` (in the release folder, or `desktop-pdf\tools` in the
-repository). It changes nothing and prints JSON; exit 0 means every check passed. It confirms both
-queues exist, that Windows applied the app's printer capabilities (A4, portrait, 300 dpi, colour),
-and that the bundled PDF renderer is present.
+repository). It changes nothing and prints JSON; exit 0 means every check passed. It checks both
+queues, their change IDs, reported capabilities and defaults (A4, portrait, 300 dpi, colour),
+and the bundled PDF renderer. A missing change ID fails the check even if capabilities match;
+see the individual JSON checks for the reported capabilities.
 
 The verifier selects the release package when installed, otherwise the development package.
 To check a specific package when both are installed, pass `-PackageName` followed by its identity

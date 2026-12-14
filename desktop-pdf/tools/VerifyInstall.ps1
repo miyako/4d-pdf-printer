@@ -62,7 +62,9 @@ try {
 
         $key = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers\${sid}:$name" -ErrorAction SilentlyContinue
         $changeId = if ($key) { $key.OpenSubKey('PrinterDriverData')?.GetValue('V4_PDC_ChangeID') } else { $null }
-        Check "$uri app PDC applied" ($null -ne $changeId) "V4_PDC_ChangeID=$changeId"
+        $hasChangeId = $null -ne $changeId -and [string]$changeId -ne '' -and
+            [string]$changeId -ine 'V4_No_ChangeID_Present'
+        Check "$uri PDC change ID present" $hasChangeId "V4_PDC_ChangeID=$changeId"
 
         $configuration = Get-PrintConfiguration -PrinterName $name
         $actual = OptionsByFeature ([xml]$configuration.PrintCapabilitiesXML)

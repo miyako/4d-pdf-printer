@@ -89,6 +89,66 @@ def package_cache(path, raw):
 
 class Source(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_install_verifier_rejects_missing_pdc_change_id(self):
+        executable = shutil.which("pwsh")
+        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
+        verifier = ROOT / "desktop-pdf/tools/VerifyInstall.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Config").mkdir()
+            (root / "Runtime").mkdir()
+            (root / "Config/IntegrationPdc.xml").write_text(
+                '<root xmlns:p="urn:test"><Page p:psftype="Feature">'
+                '<Option p:psftype="Option" p:default="true"/></Page></root>'
+            )
+            (root / "Runtime/runtime-imports.json").write_text("{}")
+            (root / "Runtime/pdf-render-worker.exe").touch()
+            for marker, expected in (
+                ("$null", False), ("''", False), ("'V4_No_ChangeID_Present'", False),
+                ("'v4_no_changeid_present'", False), ("1664389292", True),
+            ):
+                script = f"""
+$global:mockMarker = {marker}
+function Get-AppxPackage {{
+    param([string]$Name)
+    [pscustomobject]@{{ Name=$Name; PackageFullName="$Name-full"; PackageFamilyName="$Name-family";
+        InstallLocation='{str(root).replace("'", "''")}'; Status='Ok' }}
+}}
+function Get-Printer {{
+    [pscustomobject]@{{ Name='Silent'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:silent_test' }}
+    [pscustomobject]@{{ Name='SaveAs'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:save-as_test' }}
+}}
+function Get-Item {{
+    param($LiteralPath)
+    $sub = [pscustomobject]@{{}}
+    $sub | Add-Member ScriptMethod GetValue {{ param($name) $global:mockMarker }}
+    $key = [pscustomobject]@{{ sub = $sub }}
+    $key | Add-Member ScriptMethod OpenSubKey {{ param($name) $this.sub }}
+    $key
+}}
+function Get-PrintConfiguration {{
+    param($PrinterName)
+    [pscustomobject]@{{
+        PrintCapabilitiesXML='<root><Feature name="x:Page"><Option name="x:Option"/></Feature></root>'
+        PrintTicketXML='<root><Feature name="x:Page"><Option name="x:Option"/></Feature></root>'
+    }}
+}}
+& '{str(verifier).replace("'", "''")}'
+exit $LASTEXITCODE
+"""
+                encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+                result = subprocess.run(
+                    [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+                )
+                with self.subTest(marker=marker):
+                    self.assertEqual(result.returncode, 0 if expected else 1, result.stderr + result.stdout)
+                    output = json.loads(result.stdout)
+                    checks = [check for check in output["checks"] if check["check"].endswith("PDC change ID present")]
+                    self.assertEqual(len(checks), 2)
+                    self.assertEqual([check["ok"] for check in checks], [expected, expected])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_install_verifier_selects_release_or_explicit_package(self):
         executable = shutil.which("pwsh")
         self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the verifier")
