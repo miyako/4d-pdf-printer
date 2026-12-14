@@ -87,6 +87,63 @@ def package_cache(path, raw):
 
 
 class Source(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows command processor")
+    def test_sideload_wrapper_module_paths_and_exit_status(self):
+        executable = shutil.which("pwsh")
+        self.assertIsNotNone(executable, "PowerShell 7 is required to exercise the wrapper")
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True
+        )
+        inherited = result.stdout.strip()
+        self.assertIn("PowerShell", inherited)
+        clean_env = os.environ.copy()
+        for key in list(clean_env):
+            if key.lower() == "psmodulepath":
+                del clean_env[key]
+        available = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-Module -ListAvailable Appx,PrintManagement | Select-Object -ExpandProperty Name -Unique"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, check=True, env=clean_env
+        ).stdout.splitlines()
+        wrapper = (ROOT / "desktop-pdf/tools/Install.cmd").read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Install.cmd").write_bytes(wrapper)
+            (root / "Install-Sideload.ps1").write_text(
+                "param([switch]$Fail)\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "Get-AuthenticodeSignature -LiteralPath (Join-Path $PSHOME 'powershell.exe') | Out-Null\n"
+                "foreach ($name in 'Appx', 'PrintManagement') {\n"
+                "    if (Get-Module -ListAvailable -Name $name) {\n"
+                "        Import-Module $name -ErrorAction Stop; Write-Output \"synthetic-imported:$name\"\n"
+                "    }\n"
+                "}\n"
+                "Write-Output 'synthetic-installer-completed'\n"
+                "if ($Fail) { exit 37 }\n"
+            )
+            for mode in ("registry", "inherited-pwsh7"):
+                env = os.environ.copy()
+                for key in list(env):
+                    if key.lower() == "psmodulepath":
+                        del env[key]
+                if mode == "inherited-pwsh7":
+                    env["PSModulePath"] = inherited
+                for fail in (False, True):
+                    command = subprocess.list2cmdline([os.environ["ComSpec"], "/d", "/s", "/c"])
+                    command += f' ""{root / "Install.cmd"}"{" -Fail" if fail else ""}"'
+                    result = subprocess.run(
+                        command,
+                        input="\n", capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=30, env=env
+                    )
+                    with self.subTest(mode=mode, fail=fail):
+                        self.assertEqual(result.returncode, 37 if fail else 0, result.stderr)
+                        self.assertIn("synthetic-installer-completed", result.stdout)
+                        for name in available:
+                            self.assertIn(f"synthetic-imported:{name.strip()}", result.stdout)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_sideload_verifier_with_multiple_pwsh_matches(self):
         executable = shutil.which("pwsh")
