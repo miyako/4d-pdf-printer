@@ -1,0 +1,67 @@
+name: Offline setup
+
+# Build-only until the separately reviewed exact caller/file authorization and signer/FIC pin land.
+# No release write permission and no OIDC/signing job: unsigned output is never a release asset.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/offline-setup.yml'
+      - 'desktop-pdf/INSTALL.md'
+      - 'desktop-pdf/setup/**'
+      - 'desktop-pdf/tools/Install-Sideload.ps1'
+      - 'desktop-pdf/tools/VerifyInstall.ps1'
+      - 'desktop-pdf/tests/Source.py'
+
+permissions:
+  contents: read
+
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Fetch and verify the pinned installer compiler
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $download
+          if ((Get-FileHash $download).Hash -ine 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c' -or
+              (Get-AuthenticodeSignature $download).Status -ne 'Valid') { throw 'Compiler download is not the pinned trusted input.' }
+          $compiler = Join-Path $env:RUNNER_TEMP 'inno'
+          $process = Start-Process $download -ArgumentList @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES',
+              '/NORESTART', '/NOICONS', '/TASKS=""', "/DIR=`"$compiler`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Compiler installation failed.' }
+          "INNO_SETUP_COMPILER=$compiler\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Installer regression and synthetic executable integration tests
+        run: |
+          python .\desktop-pdf\tests\Source.py
+          if ($LASTEXITCODE -ne 0) { throw 'Installer regression tests failed.' }
+      - name: Build unsigned single-file offline setup from pinned signed 0.2.7.0 inputs
+        run: |
+          & .\desktop-pdf\setup\Build-OfflineSetup.ps1 -OutputRoot "$env:RUNNER_TEMP\setup" `
+              -InputDirectory "$env:RUNNER_TEMP\inputs" -ISCCPath $env:INNO_SETUP_COMPILER
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-offline-setup-not-for-distribution
+          path: |
+            ${{ runner.temp }}/setup/GenericPrintToPDF-setup.exe
+            ${{ runner.temp }}/setup/setup-build-evidence.json
+          if-no-files-found: error
+          retention-days: 7

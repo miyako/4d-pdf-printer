@@ -1,4 +1,4 @@
-"""Source/provenance checks only. Does not execute or emulate Windows APIs."""
+"""Source/provenance checks and isolated installer fixtures; never deploys the product."""
 from pathlib import Path
 import base64
 import hashlib
@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -88,7 +89,257 @@ def package_cache(path, raw):
     return raw
 
 
+def offline_fixture(root):
+    inputs = json.loads((ROOT / "desktop-pdf/setup/inputs.json").read_text(encoding="utf-8"))
+    for entry in inputs["files"]:
+        if entry["kind"] == "bundle":
+            manifest = (
+                f'<Bundle><Identity Name="{inputs["identity"]}" Publisher="{inputs["publisher"]}" '
+                f'Version="{inputs["version"]}"/><Packages>'
+                '<Package Architecture="x64"/><Package Architecture="arm64"/></Packages></Bundle>'
+            )
+            member = "AppxMetadata/AppxBundleManifest.xml"
+        else:
+            manifest = (
+                f'<Package><Identity Name="{entry["identity"]}" Publisher="{entry["publisher"]}" '
+                f'Version="{entry["version"]}" ProcessorArchitecture="{entry["architecture"]}"/>'
+                '<Properties><Framework>true</Framework></Properties></Package>'
+            )
+            member = "AppxManifest.xml"
+        with zipfile.ZipFile(root / entry["file"], "w") as archive:
+            archive.writestr(member, manifest)
+        entry["sha256"] = hashlib.sha256((root / entry["file"]).read_bytes()).hexdigest()
+    (root / "inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
+    return inputs
+
+
 class Source(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_sideload_offline_mode_never_imports_or_downloads(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        trust = "$signer = $signature.SignerCertificate" + installer.split(
+            "$signer = $signature.SignerCertificate", 1
+        )[1].split("\n$dependencies = @()", 1)[0]
+        dependencies = "$dependencies = @()" + installer.split("\n$dependencies = @()", 1)[1].split(
+            '\nStep "Checking installed package against', 1
+        )[0]
+        script = f"""
+$ErrorActionPreference = 'Stop'
+$Offline = $true; $arch = 'arm64'; $Package = 'fixture.msix'; $Certificate = 'must-not-be-imported.cer'
+$signature = [pscustomobject]@{{ Status='NotTrusted'; SignerCertificate=[pscustomobject]@{{ Subject='CN=Test' }} }}
+function Step([string]$Text) {{ }}
+function Get-ChildItem {{ throw 'certificate store access should not be reached' }}
+function Start-Process {{ throw 'elevation should not be reached' }}
+function Invoke-WebRequest {{ throw 'download should not be reached' }}
+function Get-AppxPackage {{ }}
+try {{
+{trust}
+    throw 'untrusted signature accepted'
+}} catch {{
+    if ($_.Exception.Message -notlike 'Offline installation requires an already trusted*') {{ throw }}
+}}
+try {{
+{dependencies}
+    throw 'missing framework accepted'
+}} catch {{
+    if ($_.Exception.Message -notlike 'Required arm64 framework is missing; offline*') {{ throw }}
+}}
+'PASS'
+"""
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_offline_payload_rejects_tampering_and_wrong_identity(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for case in ("valid", "hash", "signature", "publisher", "bundle", "framework", "architecture"):
+                fixture = root / case
+                fixture.mkdir()
+                inputs = offline_fixture(fixture)
+                if case == "hash":
+                    with (fixture / inputs["files"][0]["file"]).open("ab") as stream:
+                        stream.write(b"tampered")
+                elif case in ("bundle", "framework"):
+                    entry = inputs["files"][0 if case == "bundle" else 1]
+                    path = fixture / entry["file"]
+                    with zipfile.ZipFile(path) as archive:
+                        member = archive.namelist()[0]
+                        manifest = archive.read(member).decode()
+                    manifest = manifest.replace('Name="', 'Name="Wrong.', 1)
+                    with zipfile.ZipFile(path, "w") as archive:
+                        archive.writestr(member, manifest)
+                    entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                elif case == "architecture":
+                    inputs["files"][1]["architecture"] = "x86"
+                (fixture / "inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules'
+. '{str(ROOT / "desktop-pdf/setup/Payload.ps1").replace("'", "''")}'
+function Get-AuthenticodeSignature {{
+    param($LiteralPath)
+    $file = @($global:inputs.files | Where-Object file -ceq ([IO.Path]::GetFileName($LiteralPath)))[0]
+    $subject = if ($file.kind -ceq 'bundle') {{ $global:inputs.publisher }} else {{ $file.publisher }}
+    if ($global:case -ceq 'publisher') {{ $subject = 'CN=Wrong' }}
+    $status = if ($global:case -ceq 'signature') {{ 'HashMismatch' }} else {{ 'Valid' }}
+    [pscustomobject]@{{ Status=$status; SignerCertificate=[pscustomobject]@{{ Subject=$subject }} }}
+}}
+foreach ($global:case in 'valid','hash','signature','publisher','bundle','framework','architecture') {{
+    $path = Join-Path '{str(root).replace("'", "''")}' $global:case
+    $global:inputs = Get-Content -LiteralPath (Join-Path $path 'inputs.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $accepted = $true
+    try {{ Assert-Payload $path $global:inputs }} catch {{
+        if ($global:case -ceq 'valid') {{ throw }}
+        $accepted = $false
+    }}
+    if ($accepted -ne ($global:case -ceq 'valid')) {{ throw "Unexpected payload result: $global:case" }}
+}}
+'PASS'
+"""
+            path = root / "test.ps1"
+            path.write_text(script, encoding="utf-8-sig")
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt" and sys.getwindowsversion().build >= 26100,
+                         "requires supported Windows build 26100+")
+    def test_offline_backend_dependencies_warnings_and_failures(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            offline_fixture(root)
+            for name in ("Payload.ps1", "Install-Offline.ps1"):
+                shutil.copyfile(ROOT / "desktop-pdf/setup" / name, root / name)
+            (root / "Install-Sideload.ps1").write_text("""
+param($Package, [switch]$Offline)
+if (-not $Offline) { throw 'Offline mode was not requested.' }
+$global:calls.Add('main')
+if ($global:case -ceq 'main-fail') { throw 'synthetic main failure' }
+""")
+            (root / "VerifyInstall.ps1").write_text("""
+param($PackageName)
+if ($global:case -ceq 'verify-fail') { '{"ok":false,"warnings":false}'; exit 7 }
+if ($global:case -ceq 'warning') { '{"ok":true,"warnings":true}'; exit 0 }
+'{"ok":true,"warnings":false}'; exit 0
+""")
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$root = '{str(root).replace("'", "''")}'
+$env:LOCALAPPDATA = Join-Path $root 'profile'
+$global:inputs = Get-Content -LiteralPath (Join-Path $root 'inputs.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$global:calls = [Collections.Generic.List[string]]::new()
+function Get-AuthenticodeSignature {{
+    param($LiteralPath)
+    $file = @($global:inputs.files | Where-Object file -ceq ([IO.Path]::GetFileName($LiteralPath)))[0]
+    $subject = if ($file.kind -ceq 'bundle') {{ $global:inputs.publisher }} else {{ $file.publisher }}
+    $status = if ($global:case -ceq 'untrusted') {{ 'NotTrusted' }} else {{ 'Valid' }}
+    [pscustomobject]@{{ Status=$status; SignerCertificate=[pscustomobject]@{{ Subject=$subject }} }}
+}}
+function Get-AppxPackage {{
+    param($Name)
+    if ($Name -ceq 'FourDJapan.GenericPrintToPDF') {{
+        if ($global:case -in 'newer','busy') {{
+            $version = if ($global:case -ceq 'newer') {{ '0.2.8.0' }} else {{ '0.2.7.0' }}
+            [pscustomobject]@{{ Version=[version]$version; PackageFamilyName='family' }}
+        }}
+    }} elseif ($global:case -ceq 'present') {{
+        [pscustomobject]@{{ Architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture;
+            Version=[version]'14.0.33728.0'; Status='Ok'; Publisher=$global:inputs.files[1].publisher }}
+    }}
+}}
+function Get-Printer {{
+    [pscustomobject]@{{ PortName='family_desktop-pdf:save-as_test'; JobCount=1; PrinterStatus='Normal' }}
+}}
+function Add-AppxPackage {{
+    param($Path)
+    $global:calls.Add('dependency')
+    if ($global:case -ceq 'framework-fail') {{ throw 'synthetic framework failure' }}
+    $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    if ([IO.Path]::GetFileName($Path) -cne "Microsoft.VCLibs.$arch.14.00.Desktop.appx") {{
+        throw 'wrong dependency architecture'
+    }}
+}}
+foreach ($global:case in 'fresh','present','warning','untrusted','newer','busy','framework-fail','main-fail','verify-fail') {{
+    $global:calls.Clear()
+    $result = Join-Path $root $global:case
+    New-Item -ItemType Directory -Path $result | Out-Null
+    & (Join-Path $root 'Install-Offline.ps1') -ResultDirectory $result
+    $code = $LASTEXITCODE
+    $ok = $global:case -in 'fresh','present','warning'
+    if (($code -eq 0) -ne $ok) {{ throw "Wrong exit for $global:case" }}
+    $message = Get-Content -LiteralPath (Join-Path $result 'result.txt') -Raw -Encoding UTF8
+    if (($message -match '600 dpi') -ne ($global:case -ceq 'warning')) {{ throw 'Warning was lost or invented.' }}
+    $expected = switch ($global:case) {{
+        'present' {{ 'main' }} 'untrusted' {{ '' }} 'newer' {{ '' }} 'busy' {{ '' }}
+        'framework-fail' {{ 'dependency' }} default {{ 'dependency,main' }}
+    }}
+    if (($global:calls -join ',') -cne $expected) {{ throw "Wrong deployment calls for $global:case" }}
+}}
+'PASS'
+"""
+            path = root / "test.ps1"
+            path.write_text(script, encoding="utf-8-sig")
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt" and sys.getwindowsversion().build >= 26100
+                         and os.environ.get("INNO_SETUP_COMPILER"),
+                         "requires supported Windows and explicit pinned Inno Setup compiler")
+    def test_offline_executable_reports_backend_failure_and_missing_report(self):
+        compiler = os.environ["INNO_SETUP_COMPILER"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for case, report, backend_exit, success in (
+                ("ok", "Synthetic installation verified.", 0, True),
+                ("warning", "WARNING: Synthetic 600 dpi warning.", 0, True),
+                ("failed", "Synthetic package deployment failure.", 37, False),
+                ("missing", None, 0, False),
+                ("empty", "", 0, False),
+            ):
+                payload, out = root / case / "payload", root / case / "out"
+                payload.mkdir(parents=True)
+                out.mkdir()
+                script = "param($ResultDirectory)\n"
+                if report is not None:
+                    script += (
+                        f"[IO.File]::WriteAllText((Join-Path $ResultDirectory 'result.txt'), "
+                        f"'{report}', [Text.UTF8Encoding]::new($false))\n"
+                    )
+                script += f"exit {backend_exit}\n"
+                (payload / "Install-Offline.ps1").write_text(script)
+                build = subprocess.run(
+                    [compiler, "/Q", f"/DPayloadDirectory={payload}", f"/DOutputDirectory={out}",
+                     "/DPackageVersion=0.2.7.0", str(ROOT / "desktop-pdf/setup/OfflineSetup.iss")],
+                    capture_output=True, text=True, errors="replace", timeout=120
+                )
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                log = out / "install.log"
+                run = subprocess.run(
+                    [str(out / "GenericPrintToPDF-setup.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES",
+                     "/NORESTART", f"/LOG={log}"],
+                    capture_output=True, timeout=90
+                )
+                with self.subTest(case=case):
+                    self.assertEqual(run.returncode == 0, success, log.read_text(errors="replace"))
+                    if report:
+                        self.assertIn(report, log.read_text(encoding="utf-8-sig", errors="replace"))
+
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_install_verifier_warning_and_fatal_checks(self):
         executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -294,19 +545,21 @@ function Step([string]$Text) {{ }}
 function Find-ExactInstalledPackage {{ param($Path, $Architecture, $SignerThumbprint)
     if ($SignerThumbprint -cne 'fixture') {{ throw 'wrong signer' }}
     if ($global:case -eq 'mismatch') {{ throw 'payload mismatch' }}
-    if ($global:case -ne 'new' -or $global:calls.Contains('package.msix')) {{ $candidate }}
+    if ($global:case -notin 'new','offline-new' -or $global:calls.Contains('package.msix')) {{ $candidate }}
 }}
 function Add-AppxPackage {{ param($Path, $DependencyPath, [switch]$ForceApplicationShutdown)
+    if ($global:case -ceq 'offline-new' -and $ForceApplicationShutdown) {{ throw 'offline forced shutdown' }}
     $global:calls.Add($Path)
 }}
 function Get-AppxPackage {{ $candidate }}
-foreach ($global:case in 'exact', 'dependency', 'new', 'mismatch') {{
+foreach ($global:case in 'exact', 'dependency', 'new', 'offline-new', 'mismatch') {{
     $global:calls.Clear()
+    $Offline = $global:case -ceq 'offline-new'
     $dependencies = if ($global:case -eq 'dependency') {{ @('dependency.appx') }} else {{ @() }}
     try {{
 {block}
         if ($global:case -eq 'mismatch') {{ throw 'missing mismatch error' }}
-        $expected = switch ($global:case) {{ 'exact' {{ '' }} 'dependency' {{ 'dependency.appx' }} 'new' {{ 'package.msix' }} }}
+        $expected = switch ($global:case) {{ 'exact' {{ '' }} 'dependency' {{ 'dependency.appx' }} 'new' {{ 'package.msix' }} 'offline-new' {{ 'package.msix' }} }}
         if (($global:calls -join ',') -cne $expected) {{ throw "unexpected deployments for $global:case" }}
     }} catch {{
         if ($global:case -ne 'mismatch' -or $_.Exception.Message -cne 'payload mismatch' -or $global:calls.Count) {{ throw }}

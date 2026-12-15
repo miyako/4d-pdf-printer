@@ -8,7 +8,8 @@
 param(
     [string]$Package,
     [string]$Certificate,
-    [int]$QueueTimeoutSeconds = 120
+    [int]$QueueTimeoutSeconds = 120,
+    [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -120,6 +121,9 @@ $Package = (Resolve-Path -LiteralPath $Package).Path
 $signature = Get-AuthenticodeSignature -LiteralPath $Package
 if (-not $signature.SignerCertificate) { throw "$Package is not signed." }
 $signer = $signature.SignerCertificate
+if ($Offline -and $signature.Status -ne 'Valid') {
+    throw 'Offline installation requires an already trusted package signature; no certificate will be imported.'
+}
 
 Step "Certificate $($signer.Subject) ($($signer.Thumbprint))"
 $trusted = @(Get-ChildItem Cert:\LocalMachine\TrustedPeople, Cert:\LocalMachine\Root |
@@ -154,6 +158,7 @@ Step "Framework $framework ($arch)"
 if ($present.Count -gt 0) {
     Write-Host "    present ($($present[0].Version))"
 } else {
+    if ($Offline) { throw "Required $arch framework is missing; offline installation will not download it." }
     $url = "https://aka.ms/Microsoft.VCLibs.$arch.14.00.Desktop.appx"
     $download = Join-Path ([IO.Path]::GetTempPath()) "Microsoft.VCLibs.$arch.14.00.Desktop.appx"
     Write-Host "    downloading $url"
@@ -169,8 +174,10 @@ if ($installed) {
     Write-Host "    exact package already installed; skipping redeployment"
 } else {
     Step "Installing $([IO.Path]::GetFileName($Package))"
-    if ($dependencies.Count) { Add-AppxPackage -Path $Package -DependencyPath $dependencies -ForceApplicationShutdown }
-    else { Add-AppxPackage -Path $Package -ForceApplicationShutdown }
+    $deployment = @{ Path = $Package }
+    if ($dependencies.Count) { $deployment.DependencyPath = $dependencies }
+    if (-not $Offline) { $deployment.ForceApplicationShutdown = $true }
+    Add-AppxPackage @deployment
     $installed = Find-ExactInstalledPackage $Package $arch $signer.Thumbprint
 }
 if (-not $installed) { throw 'Package installed but could not be found for this user.' }
