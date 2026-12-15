@@ -375,7 +375,7 @@ public:
             "diagnosticOverride ? diagnosticOverride : std::make_shared<activation::Trace>()",
             "std::make_shared<activation::Trace>()", 1)
         self.assertEqual(hashlib.sha256(old.encode()).hexdigest(),
-                         "82affff73b14e79f1a9d9e3c9f40be0ba25919b1de07ded72226c062af7a2d19")
+                         "0777a4df1d2fc940367623831209e80abbea0c8539a8f590b343ceae66eea076")
         run = task.split("void Run(", 1)[1]
         self.assertLess(run.index("diagnostics = diagnosticOverride ?"), run.index("Point::RunEnter"))
         self.assertLess(run.index("Point::RunEnter"), run.index("task.GetDeferral()"))
@@ -549,13 +549,21 @@ public:
         add = trace.split("void Add(", 1)[1].split("void Cancel(", 1)[0]
         self.assertNotIn("co_await", add)
         self.assertNotIn("Publish(", add)
-        begin = task.split("fire_and_forget Begin()", 1)[1].split("fire_and_forget Data(", 1)[0]
+        begin = task.split("fire_and_forget Begin()", 1)[1].split("DataAdmission AdmitData(", 1)[0]
         before_start = begin.split("session.Start();", 1)[0]
         self.assertNotIn("co_await", before_start)
         self.assertIn("Trace(activation::Point::StartBefore)", before_start)
         self.assertIn("Trace(activation::Point::StartReturned)", begin)
-        self.assertLess(begin.index("auto deadline = GetTickCount64() + 45000;"),
+        self.assertIn("CallbackWaitMs = 60ull * 60 * 1000", task)
+        self.assertLess(begin.index("auto deadline = callbackDeadline.load();"),
                         begin.index("Trace(activation::Point::StartReturned)"))
+        self.assertIn("callbackDeadline = GetTickCount64() + CallbackWaitMs;", task)
+        self.assertIn("arrival < callbackDeadline.load()", task)
+        self.assertIn("RecordFinish(activation::Reason::CallbackDeadline, false, 1, true)", task)
+        self.assertIn("while (gate.Waiting() && GetTickCount64() < deadline)", begin)
+        self.assertIn("co_await resume_after(std::chrono::seconds(1))", begin)
+        self.assertIn("ClaimCallbackTimeout([]() noexcept { return GetTickCount64(); })", begin)
+        self.assertIn("StartFinalizer();", begin)
         metadata = task.split('stage = L"capture"', 1)[0]
         for point in ("RunEnter", "TriggerBefore", "TriggerAcquired", "SessionBefore", "SessionSubscribed",
                       "DataEnter", "EndpointChecked", "ContentChecked", "ConfigurationChecked",
@@ -587,9 +595,9 @@ public:
         launch = block(task, "auto launchEnd", "auto result = launch.GetResults();")
         self.assertLess(launch.index("launch.Cancel();"), launch.index('throw hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT)'))
         self.assertEqual(task.count("args.CompleteJob(status);"), 1)
-        self.assertIn("auto deadline = GetTickCount64() + 45000;", task)
-        self.assertIn("auto elected = gate.ClaimFinish(dataOwner);", task)
-        self.assertIn("if (!elected) return;", task)
+        self.assertIn("auto deadline = callbackDeadline.load();", task)
+        self.assertIn("auto elected = reserved || gate.ClaimFinish(dataOwner);", task)
+        self.assertIn("if (RecordFinish(reason, dataOwner, caller)) StartFinalizer();", task)
         self.assertIn("if (!gate.ClaimData())", task)
         self.assertIn("activation::FinalAttempt release", task)
         self.assertIn("auto reason = finalReason.load();", task)
@@ -627,7 +635,10 @@ public:
         self.assertIn("Failure(stage.c_str(), primary);", task)
         # 006: bounded journal flush strictly between CompleteBefore and CompleteJob entry.
         data_tail = task.split(tail, 1)[1].split("struct Factory", 1)[0]
-        self.assertEqual(task.count("FlushBeforeComplete()"), 1)
+        self.assertEqual(task.count("FlushBeforeComplete()"), 2)
+        late = task.split("if (admission != DataAdmission::OnTime)", 1)[1].split("StorageFolder job", 1)[0]
+        self.assertLess(late.index("Finish(activation::Reason::CallbackDeadline"), late.index("FlushBeforeComplete()"))
+        self.assertLess(late.index("FlushBeforeComplete()"), late.index("CompleteEnter("))
         self.assertLess(data_tail.index("Trace(activation::Point::CompleteBefore);"),
                         data_tail.index("co_await diagnostics->FlushBeforeComplete();"))
         self.assertLess(data_tail.index("co_await diagnostics->FlushBeforeComplete();"),

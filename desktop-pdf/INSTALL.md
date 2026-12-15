@@ -46,6 +46,9 @@ Advanced: `powershell -ExecutionPolicy Bypass -File Install-Sideload.ps1 -Packag
 
 Print from any app and choose **Generic Print to PDF**. Windows asks for a file name and location.
 
+After Windows activates the printer, it has up to one hour to receive print data. A canceled job
+may leave a background task waiting until that limit; Windows may end it sooner.
+
 ## Print silently (automation)
 
 The Silent printer never shows a dialog. It saves only jobs whose **document name** equals a
@@ -65,6 +68,8 @@ alias). Every command prints one JSON line.
    at once (exit 3 = still pending). `generic-pdf cancel <id>` withdraws a registration.
 
 Silent jobs never overwrite an existing file. A job with any other document name fails without output.
+The one-hour wait for print data also applies to the Silent printer, even if a longer completion
+budget was registered.
 
 Example (Windows PowerShell):
 

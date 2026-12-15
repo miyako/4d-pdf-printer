@@ -31,6 +31,42 @@ int wmain(int argc, wchar_t** argv) {
         tests::JournalChecks();
         tests::ReportChecks();
         tests::NativeJournalChecks();
+        for (auto [arrival, expected] : {
+            std::pair{99ull, DataAdmission::OnTime},
+            std::pair{100ull, DataAdmission::Late},
+            std::pair{101ull, DataAdmission::Late}}) {
+            auto task = make_self<Task>();
+            task->callbackDeadline = 100;
+            auto clock = [arrival]() noexcept { return arrival; };
+            Require(task->AdmitData(clock) == expected, "data admission respects activation deadline");
+            Require(task->AdmitData(clock) == DataAdmission::Duplicate, "data admission has one owner");
+            Require(!task->ClaimCallbackTimeout([]() noexcept { return 100ull; }),
+                "watchdog cannot claim an admitted callback");
+            Require(task->finalReason.load() == activation::Reason::Normal,
+                "losing watchdog does not change data owner's outcome");
+            Require(task->gate.ClaimFinish(true), "admitted data owns finalization");
+        }
+        {
+            auto task = make_self<Task>();
+            task->callbackDeadline = 100;
+            Require(!task->ClaimCallbackTimeout([]() noexcept { return 99ull; }) &&
+                task->ClaimCallbackTimeout([]() noexcept { return 100ull; }),
+                "watchdog claims only at its deadline");
+            Require(task->AdmitData([]() noexcept { return 100ull; }) == DataAdmission::Duplicate,
+                "callback cannot claim a timed-out task");
+            activation::observation::Context teardown;
+            teardown.entry = activation::ObservationStamp();
+            task->ObserveCancellation(teardown, activation::Reason::PostCompleteTeardown);
+            Require(task->finalReason.load() == activation::Reason::CallbackDeadline,
+                "rejected callback teardown cannot mask a reserved timeout");
+        }
+        {
+            auto task = make_self<Task>();
+            task->callbackDeadline = 100;
+            Require(task->gate.ClaimFinish(false) &&
+                task->AdmitData([]() noexcept { return 99ull; }) == DataAdmission::Duplicate,
+                "callback cannot claim a finalized task");
+        }
         tests::LifetimeChecks(get_module_lock());
         static_assert(!std::is_copy_constructible_v<activation::ModuleLifetime> &&
             !std::is_move_constructible_v<activation::ModuleLifetime>);

@@ -11,6 +11,10 @@ using namespace Windows::ApplicationModel;
 using namespace Windows::ApplicationModel::Background;
 using namespace Windows::Graphics::Printing::Workflow;
 
+inline constexpr std::uint64_t CallbackWaitMs = 60ull * 60 * 1000;
+
+enum class DataAdmission { OnTime, Late, Duplicate };
+
 // Same bytes (UTF-8 BOM + compact JSON) and pending-then-rename protocol as Publish, written
 // synchronously through the journal's Win32 path: the StorageFile round trip after CompleteJob
 // delayed the journal seal 62-125 ms past the teardown cancel (0.1.0.7 device series).
@@ -37,7 +41,9 @@ public:
     IAsyncOperation<FullTrustProcessLaunchResult> launch{nullptr};
     activation::Subscription<event_token> dataToken, cancelToken;
     std::mutex mutex;
+    std::mutex callbackMutex;
     std::atomic<bool> canceled{false};
+    std::atomic<std::uint64_t> callbackDeadline{0};
     activation::TaskGate gate;
     std::atomic<activation::Reason> finalReason{activation::Reason::Normal};
     std::shared_ptr<activation::Trace> diagnostics;
@@ -91,7 +97,7 @@ public:
         } catch (...) { Failure(L"journal finalization", to_hresult()); }
         DetachCancel();
     }
-    void Finish(activation::Reason reason, bool dataOwner, std::uint8_t caller) noexcept {
+    bool RecordFinish(activation::Reason reason, bool dataOwner, std::uint8_t caller, bool reserved = false) noexcept {
         activation::observation::Finish attempt;
         attempt.entry = activation::ObservationStamp(); attempt.caller = caller;
         attempt.requested = static_cast<std::uint8_t>(reason); attempt.owner = dataOwner;
@@ -108,10 +114,16 @@ public:
                 diagnostics->Observe().SetReason(context, GetTickCount64(), static_cast<std::uint8_t>(reason));
             }
         }
-        auto elected = gate.ClaimFinish(dataOwner);
+        auto elected = reserved || gate.ClaimFinish(dataOwner);
         attempt.gate = elected;
         if (diagnostics) diagnostics->Observe().FinishAttempt(attempt);
-        if (!elected) return;
+        if (reason == activation::Reason::CallbackDeadline) {
+            Trace(activation::Point::CallbackDeadline, hresult{HRESULT_FROM_WIN32(ERROR_TIMEOUT)});
+            Failure(L"data callback deadline", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        }
+        return elected;
+    }
+    void StartFinalizer() noexcept {
         try { Finalize(); }
         catch (...) {
             Failure(L"finalizer scheduling", to_hresult());
@@ -119,7 +131,11 @@ public:
             ReleaseDeferral();
         }
     }
+    void Finish(activation::Reason reason, bool dataOwner, std::uint8_t caller) noexcept {
+        if (RecordFinish(reason, dataOwner, caller)) StartFinalizer();
+    }
     void Run(IBackgroundTaskInstance const& task) {
+        callbackDeadline = GetTickCount64() + CallbackWaitMs;
         try { diagnostics = diagnosticOverride ? diagnosticOverride : std::make_shared<activation::Trace>(); }
         catch (...) { Failure(L"activation diagnostics setup", to_hresult()); }
         Trace(activation::Point::RunEnter);
@@ -177,25 +193,39 @@ public:
             Trace(activation::Point::SessionSubscribed);
             Trace(activation::Point::StartBefore);
             session.Start();
-            auto deadline = GetTickCount64() + 45000;
+            auto deadline = callbackDeadline.load();
             Trace(activation::Point::StartReturned);
             while (gate.Waiting() && GetTickCount64() < deadline)
-                co_await resume_after(std::chrono::milliseconds(25));
-            if (gate.Waiting()) {
-                Trace(activation::Point::CallbackDeadline, hresult{HRESULT_FROM_WIN32(ERROR_TIMEOUT)});
-                Failure(L"data callback deadline", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
-                Finish(activation::Reason::CallbackDeadline, false, 1);
-            }
+                co_await resume_after(std::chrono::seconds(1));
+            if (ClaimCallbackTimeout([]() noexcept { return GetTickCount64(); }))
+                StartFinalizer();
         } catch (...) {
             auto hr = to_hresult(); Trace(activation::Point::SessionFailure, hr);
             Failure(L"session start", hr); Finish(activation::Reason::SessionError, false, 2);
         }
     }
+    template<typename Clock> DataAdmission AdmitData(Clock now) noexcept {
+        std::scoped_lock lock(callbackMutex);
+        auto arrival = now();
+        if (!gate.ClaimData()) return DataAdmission::Duplicate;
+        return arrival < callbackDeadline.load() ? DataAdmission::OnTime : DataAdmission::Late;
+    }
+    template<typename Clock> bool ClaimCallbackTimeout(Clock now) noexcept {
+        std::scoped_lock lock(callbackMutex);
+        if (now() < callbackDeadline.load() || !gate.ClaimFinish(false)) return false;
+        return RecordFinish(activation::Reason::CallbackDeadline, false, 1, true);
+    }
     fire_and_forget Data(PrintWorkflowVirtualPrinterDataAvailableEventArgs args) {
         auto lifetime = get_strong();
+        auto admission = AdmitData([]() noexcept { return GetTickCount64(); });
         Trace(activation::Point::DataEnter);
-        if (!gate.ClaimData()) {
-            Trace(activation::Point::DuplicateData);
+        if (admission != DataAdmission::OnTime) {
+            if (admission == DataAdmission::Late) {
+                Trace(activation::Point::PreJobFailure, hresult{HRESULT_FROM_WIN32(ERROR_TIMEOUT)});
+                Finish(activation::Reason::CallbackDeadline, false, 1);
+                try { if (diagnostics) co_await diagnostics->FlushBeforeComplete(); }
+                catch (...) { Failure(L"journal pre-complete flush", to_hresult()); }
+            } else Trace(activation::Point::DuplicateData);
             auto owned = diagnostics && diagnostics->Observe().CompleteEnter(
                 {activation::ObservationStamp(), static_cast<std::uint32_t>(PrintWorkflowSubmittedStatus::Failed)});
             try {
@@ -207,8 +237,10 @@ public:
                 if (diagnostics) diagnostics->Observe().CompleteReturn(
                     owned, {activation::ObservationStamp(), static_cast<std::uint32_t>(hr.value)});
                 Trace(activation::Point::CompleteFailure, hr);
-                Failure(L"duplicate completion", hr);
+                Failure(L"rejected callback completion", hr);
             }
+            if (admission == DataAdmission::Late)
+                Finish(activation::Reason::Normal, true, 4);
             co_return;
         }
         StorageFolder job{nullptr}, registrationFolder{nullptr};

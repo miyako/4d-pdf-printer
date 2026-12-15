@@ -392,6 +392,45 @@ inline void NativeJournalChecks(FreshTrialRoot const* suite = nullptr) {
             receipt.GetNamedString(L"drain_state") == L"drained",
             "actual finalizer can drain pre-job activation/Data failure without inventing a job binding");
     }
+    for (bool lateData : {false, true}) {
+        TrialDirectory directory(suite);
+        auto io = std::make_shared<TrialIo>(directory.path.wstring());
+        std::atomic<unsigned> calls{};
+        auto done = TestSignal(); APTTYPE apartment{};
+        auto task = make_self<::Task>();
+        task->diagnostics = std::make_shared<Trace>(io);
+        task->deferral = make<TestDeferral>(calls, done.get(), false, apartment).as<BackgroundTaskDeferral>();
+        task->callbackDeadline = 100;
+        if (lateData) {
+            Require(task->AdmitData([]() noexcept { return 100ull; }) == DataAdmission::Late,
+                "late Data owns callback until failed completion");
+            task->Trace(Point::PreJobFailure, hresult{HRESULT_FROM_WIN32(ERROR_TIMEOUT)});
+            task->Finish(Reason::CallbackDeadline, false, 1);
+            Require(calls == 0 && task->finalReason.load() == Reason::CallbackDeadline,
+                "late Data records timeout before completion without releasing deferral");
+            AwaitTest(task->diagnostics->FlushBeforeComplete());
+            Require(task->diagnostics->PreComplete().state == FlushState::Flushed,
+                "late Data flushes timeout records before completion");
+            Require(task->diagnostics->Observe().CompleteEnter(
+                {ObservationStamp(), static_cast<std::uint32_t>(PrintWorkflowSubmittedStatus::Failed)}),
+                "late callback records failed completion");
+            observation::Context teardown;
+            teardown.entry = ObservationStamp();
+            teardown = task->diagnostics->Observe().EnterCancel(teardown);
+            task->ObserveCancellation(teardown, Reason::PostCompleteTeardown);
+            task->Finish(Reason::PostCompleteTeardown, false, 3);
+            task->Finish(Reason::Normal, true, 4);
+        } else {
+            Require(task->ClaimCallbackTimeout([]() noexcept { return 100ull; }),
+                "no-callback timeout reserves finalization");
+            task->StartFinalizer();
+        }
+        WaitTest(done.get());
+        auto receipt = Parse(io->receipt, 4096);
+        Require(calls == 1 && receipt.GetNamedString(L"finalize_reason") == L"callback-deadline" &&
+            receipt.GetNamedString(L"drain_state") == L"drained",
+            "timeout finalizer serializes a valid terminal receipt");
+    }
     for (auto fault : {Stage::None, Stage::Write}) {
         TrialDirectory directory(suite);
         auto io = std::make_shared<TrialIo>(directory.path.wstring());

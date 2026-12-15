@@ -422,8 +422,12 @@ drain allowance and **up to500ms** independent terminal-receipt allowance within
 one **2000ms absolute added wait**. First OS/internal cancellation tightens the
 deadline to **first request+250ms**, inclusive of existing job cleanup, not another
 allowance afterward. If already expired, there is no added diagnostic wait.
-An auto-reset signal and timed async waits replace neither the job deadline nor
-the existing callback watchdog. No STA `.get()`, storage polling, retry or deletion.
+Windows can activate the task while the printing application is still spooling.
+The task has a one-hour deadline after activation for print data and rejects a
+callback that arrives at or after it; Windows may end the task sooner. A canceled
+job may leave the task waiting until that limit if Windows sends neither a data
+callback nor a cancellation. A longer silent completion budget does not extend
+this limit. No STA `.get()`, storage polling, retry or deletion.
 Normal WinRT awaiters restore the finalizer's calling COM context; file work runs
 on the background pool with the existing MTA-usage guard.
 
