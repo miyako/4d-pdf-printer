@@ -228,6 +228,7 @@ exit $LASTEXITCODE
                 cases = []
                 for case, expected in (("matching", "MATCH"), ("different", "ERROR"),
                                        ("missing", "ERROR"), ("unhealthy", "ERROR"),
+                                       ("signature-invalid", "ERROR"), ("signer-changed", "ERROR"),
                                        ("other-version", "ABSENT")):
                     status = "Error" if case == "unhealthy" else "Ok"
                     version = "1.2.2.0" if case == "other-version" else "1.2.3.0"
@@ -237,10 +238,10 @@ exit $LASTEXITCODE
                         setup += f"; [IO.File]::Delete('{str(payload).replace(chr(39), chr(39)*2)}')"
                     for candidate in (package, bundle):
                         cases.append(f"""
-$global:caseVersion = '{version}'; $global:caseStatus = '{status}'
+$global:caseVersion = '{version}'; $global:caseStatus = '{status}'; $global:caseName = '{case}'
 {setup}
 try {{
-    $result = Find-ExactInstalledPackage '{str(candidate).replace("'", "''")}' 'arm64'
+    $result = Find-ExactInstalledPackage '{str(candidate).replace("'", "''")}' 'arm64' 'fixture'
     $actual = if ($result) {{ 'MATCH' }} else {{ 'ABSENT' }}
 }} catch {{ $actual = 'ERROR' }}
 if ($actual -cne '{expected}') {{ throw '{case} {candidate.name}: expected {expected}, got ' + $actual }}
@@ -252,13 +253,20 @@ function Get-AppxPackage {{
     [pscustomobject]@{{ Name='Test.Package'; Publisher='CN=Test'; Version=[version]$global:caseVersion;
         Architecture='Arm64'; Status=$global:caseStatus; InstallLocation='{str(installed).replace("'", "''")}' }}
 }}
+function Get-AuthenticodeSignature {{ param($LiteralPath)
+    $status = if ($global:caseName -eq 'signature-invalid') {{ 'HashMismatch' }} else {{ 'Valid' }}
+    $thumbprint = if ($global:caseName -eq 'signer-changed') {{ 'other' }} else {{ 'fixture' }}
+    [pscustomobject]@{{ Status=$status; StatusMessage=$status;
+        SignerCertificate=[pscustomobject]@{{ Thumbprint=$thumbprint }} }}
+}}
 {functions}
 {''.join(cases)}
 'PASS'
 """
-                encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+                script_path = root / "payload-test.ps1"
+                script_path.write_text(script, encoding="utf-8-sig")
                 result = subprocess.run(
-                    [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    [executable, "-NoProfile", "-NonInteractive", "-File", str(script_path)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
                 )
                 with self.subTest(executable=executable):
@@ -278,14 +286,15 @@ function Get-AppxPackage {{
             script = f"""
 $ErrorActionPreference = 'Stop'
 $Package = 'package.msix'; $arch = 'arm64'
-$signer = [pscustomobject]@{{ Subject = 'CN=Test' }}
+$signer = [pscustomobject]@{{ Subject = 'CN=Test'; Thumbprint = 'fixture' }}
 $global:calls = [Collections.Generic.List[string]]::new()
 $candidate = [pscustomobject]@{{ Name='Test.Package'; Publisher='CN=Test'; Architecture='arm64';
     InstallLocation='{str(root).replace("'", "''")}'; PackageFullName='Test.Package-full' }}
 function Step([string]$Text) {{ }}
-function Find-ExactInstalledPackage {{ param($Path, $Architecture)
+function Find-ExactInstalledPackage {{ param($Path, $Architecture, $SignerThumbprint)
+    if ($SignerThumbprint -cne 'fixture') {{ throw 'wrong signer' }}
     if ($global:case -eq 'mismatch') {{ throw 'payload mismatch' }}
-    if ($global:case -ne 'new') {{ $candidate }}
+    if ($global:case -ne 'new' -or $global:calls.Contains('package.msix')) {{ $candidate }}
 }}
 function Add-AppxPackage {{ param($Path, $DependencyPath, [switch]$ForceApplicationShutdown)
     $global:calls.Add($Path)
@@ -312,6 +321,40 @@ foreach ($global:case in 'exact', 'dependency', 'new', 'mismatch') {{
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_sideload_rechecks_trusted_signature(self):
+        windows_ps = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        gate = installer.rsplit("$signature = Get-AuthenticodeSignature -LiteralPath $Package", 1)[1]
+        gate = "$signature = Get-AuthenticodeSignature -LiteralPath $Package" + gate.split("\n$dependencies =", 1)[0]
+        script = f"""
+$ErrorActionPreference = 'Stop'
+$Package = 'package.msix'
+$signer = [pscustomobject]@{{ Thumbprint = 'original' }}
+function Get-AuthenticodeSignature {{ param($LiteralPath)
+    $certificate = if ($global:case -eq 'changed') {{ 'other' }} else {{ 'original' }}
+    $status = if ($global:case -eq 'invalid') {{ 'HashMismatch' }} else {{ 'Valid' }}
+    [pscustomobject]@{{ Status = $status; StatusMessage = $status;
+        SignerCertificate = [pscustomobject]@{{ Thumbprint = $certificate }} }}
+}}
+foreach ($global:case in 'valid','invalid','changed') {{
+    try {{
+{gate}
+        if ($global:case -ne 'valid') {{ throw 'signature gate accepted an invalid package' }}
+    }} catch {{
+        if ($global:case -eq 'valid' -or $_.Exception.Message -notlike 'Package signature is not valid*') {{ throw }}
+    }}
+}}
+'PASS'
+"""
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        result = subprocess.run(
+            [windows_ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("PASS", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_install_verifier_selects_release_or_explicit_package(self):

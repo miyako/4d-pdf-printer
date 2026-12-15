@@ -25,14 +25,19 @@ function Read-ZipXml($Archive, [string]$Name) {
     $reader = [IO.StreamReader]::new($entry.Open())
     try { [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
 }
-function Find-ExactInstalledPackage([string]$Path, [string]$Architecture) {
+function Find-ExactInstalledPackage([string]$Path, [string]$Architecture, [string]$SignerThumbprint) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $stream = [IO.File]::OpenRead($Path)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $archive = $null
     $innerStream = $null
     $inner = $null
     try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path
+        if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or
+            $signature.SignerCertificate.Thumbprint -ne $SignerThumbprint) {
+            throw "Package signature changed or is not valid: $($signature.StatusMessage)"
+        }
         $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
         $contents = $archive
         if ($Path -match '\.(msixbundle|appxbundle)$') {
@@ -135,6 +140,11 @@ if ($signature.Status -eq 'Valid') {
         -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command)
     if ($process.ExitCode -ne 0) { throw "Certificate import failed ($($process.ExitCode))." }
 }
+$signature = Get-AuthenticodeSignature -LiteralPath $Package
+if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or
+    $signature.SignerCertificate.Thumbprint -ne $signer.Thumbprint) {
+    throw "Package signature is not valid and trusted: $($signature.StatusMessage)"
+}
 
 $dependencies = @()
 $framework = 'Microsoft.VCLibs.140.00.UWPDesktop'
@@ -153,7 +163,7 @@ if ($present.Count -gt 0) {
 }
 
 Step "Checking installed package against $([IO.Path]::GetFileName($Package))"
-$installed = Find-ExactInstalledPackage $Package $arch
+$installed = Find-ExactInstalledPackage $Package $arch $signer.Thumbprint
 if ($installed) {
     foreach ($dependency in $dependencies) { Add-AppxPackage -Path $dependency }
     Write-Host "    exact package already installed; skipping redeployment"
@@ -161,11 +171,7 @@ if ($installed) {
     Step "Installing $([IO.Path]::GetFileName($Package))"
     if ($dependencies.Count) { Add-AppxPackage -Path $Package -DependencyPath $dependencies -ForceApplicationShutdown }
     else { Add-AppxPackage -Path $Package -ForceApplicationShutdown }
-    $installed = $null
-    $publisher = $signer.Subject
-    foreach ($candidate in @(Get-AppxPackage | Where-Object { $_.Publisher -eq $publisher -and $_.Architecture.ToString().ToLowerInvariant() -eq $arch })) {
-        if (Test-Path -LiteralPath (Join-Path $candidate.InstallLocation 'Config\IntegrationPdc.xml')) { $installed = $candidate }
-    }
+    $installed = Find-ExactInstalledPackage $Package $arch $signer.Thumbprint
 }
 if (-not $installed) { throw 'Package installed but could not be found for this user.' }
 Write-Host "    $($installed.PackageFullName)"
