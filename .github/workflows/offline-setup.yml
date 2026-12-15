@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
 jobs:
   build:
     runs-on: windows-11-arm
@@ -26,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -45,12 +51,12 @@ jobs:
           "INNO_SETUP_COMPILER=$compiler\ISCC.exe" >> $env:GITHUB_ENV
       - name: Installer regression and synthetic executable integration tests
         run: |
-          python desktop-pdf/tests/Source.py
+          python .\desktop-pdf\tests\Source.py
           if ($LASTEXITCODE -ne 0) { throw 'Installer regression tests failed.' }
       - name: Build unsigned single-file offline setup from pinned signed 0.2.7.0 inputs
         run: |
-          & ./desktop-pdf/setup/Build-OfflineSetup.ps1 -OutputRoot "$env:RUNNER_TEMP/setup" `
-              -InputDirectory "$env:RUNNER_TEMP/inputs" -ISCCPath $env:INNO_SETUP_COMPILER
+          & .\desktop-pdf\setup\Build-OfflineSetup.ps1 -OutputRoot "$env:RUNNER_TEMP\setup" `
+              -InputDirectory "$env:RUNNER_TEMP\inputs" -ISCCPath $env:INNO_SETUP_COMPILER
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: unsigned-offline-setup-not-for-distribution
