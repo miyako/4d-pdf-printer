@@ -203,17 +203,20 @@ Authenticode signature before running it. The build also pins its `ISCC.exe` dig
 ```
 
 The result is a real single-file `GenericPrintToPDF-setup.exe`, **unsigned and not distributable**
-until the following gates pass. `.github/workflows/offline-setup.yml` currently builds and tests
-without OIDC, signing or release-write permissions. Its synthetic executable tests exercise
+until the following gates pass. PRs and default dispatches of `.github/workflows/offline-setup.yml`
+build and test without OIDC or signing. It has no release-write permissions. Its synthetic executable tests exercise
 successful completion, disclosed warnings, deployment failure and a missing backend report;
 they never install the product.
 
-The central signer already accepts PE executables, but this repository's current authorization
-covers only `release.yml` and `GenericPrintToPDF.msixbundle`. A separately reviewed per-caller
-exact-file authorization must admit only `offline-setup.yml` and `GenericPrintToPDF-setup.exe`,
-preserving the old caller's bundle-only authorization. Any required signer-code pin and Entra
-FIC changes must be coordinated; a policy edit alone cannot enable code absent from the pinned
-service. Do not rename an EXE to the allowlisted bundle name or self-sign a release installer.
+The reviewed central policy now admits only `offline-setup.yml` and `GenericPrintToPDF-setup.exe`
+for the additional caller, preserving `release.yml`'s bundle-only authorization and old pin.
+The offline caller pins signer commit `3475605632b06b03289b1aca3bc07bde658a7c8b`. Signing requires
+an explicit manual-main `mode=sign` dispatch, the exact approved source SHA, and an authorized
+owner's confirmation of the repository-specific FIC recorded in `OFFLINE_SETUP_FIC_WORKFLOW_SHA`.
+See [the exact additive FIC configuration and owner procedure](setup/FIC.md).
+Do not trigger signing before that confirmation, rename an EXE to the bundle name, or self-sign.
+Only the EXE is in the unsigned signing artifact; build evidence and clean-test prerequisite
+inventory are separate so they cannot broaden the central exact-file admission.
 
 After authorized signing, bind the returned original/signed digests, caller commit, run/attempt,
 publisher and timestamp to the unsigned build evidence. Verify the final executable with

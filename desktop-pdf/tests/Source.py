@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
@@ -114,6 +115,70 @@ def offline_fixture(root):
 
 
 class Source(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_offline_signing_gate_requires_owner_confirmation_and_exact_dispatch(self):
+        workflow = (ROOT / ".github/workflows/offline-setup.yml").read_text()
+        gate = textwrap.dedent(workflow.split("        run: |\n", 1)[1].split("\n  build:", 1)[0])
+        pin = re.search(r"uses: miyako/4d-windows-signing/\.github/workflows/sign-windows.yml@([0-9a-f]{40})",
+                        workflow).group(1)
+        fic = json.loads((ROOT / "desktop-pdf/setup/offline-setup-fic.json").read_text())
+        self.assertIn(f"claims['job_workflow_ref'] eq 'miyako/4d-windows-signing/.github/workflows/sign-windows.yml@{pin}'",
+                      fic["claimsMatchingExpression"]["value"])
+        baseline = {
+            "EVENT_NAME": "workflow_dispatch", "MODE": "sign", "SOURCE_REF": "refs/heads/main",
+            "SOURCE_SHA": "1" * 40, "EXPECTED_SHA": "1" * 40, "REPOSITORY": "miyako/4d-pdf-printer",
+            "REPOSITORY_ID": "1436676651", "OWNER_ID": "1725068", "CONFIRMED_FIC_SHA": pin,
+        }
+        cases = [
+            ("approved-sign-dispatch", {}, True),
+            ("default-build", {"MODE": "build", "CONFIRMED_FIC_SHA": ""}, True),
+            ("pr-build", {"EVENT_NAME": "pull_request", "MODE": "", "CONFIRMED_FIC_SHA": ""}, True),
+            ("pr-sign", {"EVENT_NAME": "pull_request"}, False),
+            ("push-sign", {"EVENT_NAME": "push"}, False),
+            ("unknown-mode", {"MODE": "release"}, False),
+            ("branch-sign", {"SOURCE_REF": "refs/heads/feature"}, False),
+            ("wrong-repository", {"REPOSITORY": "miyako/other"}, False),
+            ("wrong-repository-id", {"REPOSITORY_ID": "1"}, False),
+            ("wrong-owner", {"OWNER_ID": "1"}, False),
+            ("missing-source-approval", {"EXPECTED_SHA": ""}, False),
+            ("different-source", {"EXPECTED_SHA": "2" * 40}, False),
+            ("unconfirmed-fic", {"CONFIRMED_FIC_SHA": ""}, False),
+            ("stale-fic", {"CONFIRMED_FIC_SHA": "3" * 40}, False),
+        ]
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gate.ps1").write_text(gate)
+            (root / "cases.json").write_text(json.dumps({
+                "baseline": baseline,
+                "cases": [{"name": name, "env": env, "accepted": accepted} for name, env, accepted in cases],
+            }))
+            script = """
+param($Root)
+$ErrorActionPreference = 'Stop'
+$data = Get-Content -LiteralPath (Join-Path $Root 'cases.json') -Raw | ConvertFrom-Json
+foreach ($case in $data.cases) {
+    foreach ($item in $data.baseline.PSObject.Properties) {
+        [Environment]::SetEnvironmentVariable($item.Name, $item.Value, 'Process')
+    }
+    foreach ($item in $case.env.PSObject.Properties) {
+        [Environment]::SetEnvironmentVariable($item.Name, $item.Value, 'Process')
+    }
+    $accepted = $true
+    try { & (Join-Path $Root 'gate.ps1') } catch { $accepted = $false }
+    if ($accepted -ne $case.accepted) { throw "Unexpected gate outcome: $($case.name)" }
+}
+'PASS'
+"""
+            path = root / "test.ps1"
+            path.write_text(script)
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(path), str(root)],
+                capture_output=True, text=True, errors="replace", timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS", result.stdout)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_sideload_offline_mode_never_imports_or_downloads(self):
         executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")

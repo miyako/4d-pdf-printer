@@ -1,9 +1,21 @@
 name: Offline setup
 
-# Build-only until the separately reviewed exact caller/file authorization and signer/FIC pin land.
-# No release write permission and no OIDC/signing job: unsigned output is never a release asset.
+# PRs and default dispatches build without OIDC. Signing requires an explicit main dispatch,
+# an approved source SHA and owner confirmation of the repository-specific FIC. Never publishes.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Build only, or sign without publishing after owner-confirmed FIC activation
+        type: choice
+        options: [build, sign]
+        default: build
+        required: true
+      expected_sha:
+        description: Exact approved main commit, required only for signing
+        type: string
+        default: ''
+        required: false
   pull_request:
     paths:
       - '.github/workflows/offline-setup.yml'
@@ -22,9 +34,51 @@ env:
   GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Gate signing on exact source and owner-confirmed federation
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          CONFIRMED_FIC_SHA: ${{ vars.OFFLINE_SETUP_FIC_WORKFLOW_SHA }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -ceq 'pull_request') {
+              if ($env:MODE) { throw 'A PR cannot request signing.' }
+              return
+          }
+          if ($env:EVENT_NAME -cne 'workflow_dispatch' -or $env:MODE -cnotin 'build','sign') {
+              throw 'Unsupported event or mode.'
+          }
+          if ($env:MODE -ceq 'build') { return }
+          if ($env:SOURCE_REF -cne 'refs/heads/main' -or
+              $env:REPOSITORY -cne 'miyako/4d-pdf-printer' -or
+              $env:REPOSITORY_ID -cne '1436676651' -or $env:OWNER_ID -cne '1725068') {
+              throw 'Signing requires the exact repository and main ref.'
+          }
+          if ($env:EXPECTED_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:EXPECTED_SHA -cne $env:SOURCE_SHA) {
+              throw 'Signing requires the exact approved source SHA.'
+          }
+          if ($env:CONFIRMED_FIC_SHA -cne '3475605632b06b03289b1aca3bc07bde658a7c8b') {
+              throw 'The authorized owner has not confirmed the repository-specific FIC for this signer pin.'
+          }
+
   build:
+    needs: preflight
     runs-on: windows-11-arm
     timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
     defaults:
       run:
         shell: pwsh
@@ -34,6 +88,34 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Inventory clean offline test prerequisites without changing packages
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PSModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          $frameworks = @(Get-AppxPackage -Name 'Microsoft.VCLibs.140.00.UWPDesktop' | Where-Object {
+              $_.Architecture.ToString().ToLowerInvariant() -ceq $arch
+          })
+          $packages = @(Get-AppxPackage)
+          $inventory = [ordered]@{
+              schema = '4d-pdf-printer.offline-clean-prerequisites'
+              test_executed = $false
+              architecture = $arch
+              os_build = [Environment]::OSVersion.Version.Build
+              product_present = @(Get-AppxPackage -AllUsers -Name 'FourDJapan.GenericPrintToPDF').Count -gt 0
+              frameworks = @($frameworks | ForEach-Object {
+                  $framework = $_
+                  [ordered]@{
+                      package = $framework.PackageFullName
+                      dependent_packages = @($packages | Where-Object {
+                          @($_.Dependencies | Where-Object PackageFullName -ceq $framework.PackageFullName).Count -gt 0
+                      } | ForEach-Object PackageFullName)
+                  }
+              })
+          }
+          $inventory | ConvertTo-Json -Depth 6 |
+              Tee-Object -FilePath "$env:RUNNER_TEMP\offline-clean-prerequisites.json"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
@@ -58,10 +140,29 @@ jobs:
           & .\desktop-pdf\setup\Build-OfflineSetup.ps1 -OutputRoot "$env:RUNNER_TEMP\setup" `
               -InputDirectory "$env:RUNNER_TEMP\inputs" -ISCCPath $env:INNO_SETUP_COMPILER
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload
         with:
           name: unsigned-offline-setup-not-for-distribution
-          path: |
-            ${{ runner.temp }}/setup/GenericPrintToPDF-setup.exe
-            ${{ runner.temp }}/setup/setup-build-evidence.json
+          path: ${{ runner.temp }}/setup/GenericPrintToPDF-setup.exe
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: offline-setup-build-evidence
+          path: |
+            ${{ runner.temp }}/setup/setup-build-evidence.json
+            ${{ runner.temp }}/offline-clean-prerequisites.json
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'sign'
+    needs: [preflight, build]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@3475605632b06b03289b1aca3bc07bde658a7c8b
+    with:
+      unsigned-artifact-id: ${{ needs.build.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.build.outputs.artifact-digest }}
