@@ -43,6 +43,26 @@ settings matter. The warning does not mean the Silent printer passed with mismat
 
 Advanced: `powershell -ExecutionPolicy Bypass -File Install-Sideload.ps1 -Package <file> -Certificate <file.cer>`.
 
+### Single-file offline setup (not yet released)
+
+The offline installer is being validated; the published 0.2.7.0 assets are still the bundle and
+sideload ZIP. Do not distribute unsigned setup builds.
+
+When a verified **`GenericPrintToPDF-setup.exe`** is supplied, download that one file and run it.
+Check its Digital Signatures publisher is **株式会社フォーディー・ジャパン**, then choose **Install**.
+It contains the unchanged signed application and Microsoft-signed x64 and ARM64 Visual C++
+frameworks, selects your PC's architecture, and installs for your current Windows account.
+No network download, certificate import, administrator request, forced app shutdown, uninstall,
+or printer reset is performed. Close active print jobs first. An existing newer version is not
+downgraded; an exact installed package is verified rather than redeployed.
+
+Windows must already trust the Microsoft and application signing chains; setup fails rather
+than importing certificates if offline trust validation fails. Missing/broken printers and
+other verification failures are shown as errors, not success. The Save As capability warning
+described above is shown on the completion page if applicable. Detailed logs are retained under
+`%LOCALAPPDATA%\GenericPrintToPDF\Setup`. Uninstall the application through **Installed apps**;
+the setup executable does not create a second uninstaller.
+
 ## Print with Save As
 
 Print from any app and choose **Generic Print to PDF**. Windows asks for a file name and location.
@@ -117,3 +137,6 @@ The PDF renderer bundled under `Runtime\` in the install folder uses open-source
 `Runtime\notices\`. Several are LGPL: `THIRD-PARTY-SOFTWARE.md` in this kit lists them, says where
 their source code is (the `*-source-<arch>.zip` files on the same GitHub release) and how to make
 the app use a renderer you built yourself.
+
+The offline setup wizard is built with unmodified [Inno Setup](https://jrsoftware.org/isinfo.php).
+Its embedded framework packages are the Microsoft Visual C++ UWP Desktop Runtime packages.

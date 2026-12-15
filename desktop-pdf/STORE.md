@@ -185,6 +185,52 @@ submission still uses the Partner Center identity (section 2) and is re-signed b
   and only writes files registered with `generic-pdf register`; without a registration it
   completes the job without output by design."
 
+## Single-file offline setup
+
+`setup/inputs.json` pins the already device-validated signed 0.2.7.0 bundle/kit and Microsoft's
+x64/ARM64 Desktop Bridge framework packages by SHA-256. Building setup does not rebuild or
+re-sign the MSIX bundle, change its identity, or replace existing release assets. Updating an
+input requires reviewing its official origin, hash, signature, manifest and original signing
+provenance; a changed download is an error, never an automatic lock-file refresh.
+
+Use the official Inno Setup **6.7.4** distribution (installer SHA-256
+`a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`), checking its trusted
+Authenticode signature before running it. The build also pins its `ISCC.exe` digest.
+
+```powershell
+& .\desktop-pdf\setup\Build-OfflineSetup.ps1 -OutputRoot C:\build\setup `
+    -InputDirectory C:\build\inputs -ISCCPath 'C:\tools\Inno Setup 6\ISCC.exe'
+```
+
+The result is a real single-file `GenericPrintToPDF-setup.exe`, **unsigned and not distributable**
+until the following gates pass. `.github/workflows/offline-setup.yml` currently builds and tests
+without OIDC, signing or release-write permissions. Its synthetic executable tests exercise
+successful completion, disclosed warnings, deployment failure and a missing backend report;
+they never install the product.
+
+The central signer already accepts PE executables, but this repository's current authorization
+covers only `release.yml` and `GenericPrintToPDF.msixbundle`. A separately reviewed per-caller
+exact-file authorization must admit only `offline-setup.yml` and `GenericPrintToPDF-setup.exe`,
+preserving the old caller's bundle-only authorization. Any required signer-code pin and Entra
+FIC changes must be coordinated; a policy edit alone cannot enable code absent from the pinned
+service. Do not rename an EXE to the allowlisted bundle name or self-sign a release installer.
+
+After authorized signing, bind the returned original/signed digests, caller commit, run/attempt,
+publisher and timestamp to the unsigned build evidence. Verify the final executable with
+SignTool and preserve its hash/evidence independently. Run `setup/Test-OfflineCleanInstall.ps1`
+only on a **disposable supported GitHub-hosted Windows runner**, passing the exact signed EXE
+and its expected SHA-256. It refuses a preinstalled product, requires the target framework to be
+absent (and refuses to remove unrelated dependent apps), blocks outbound traffic **before**
+checking trust, installs and repeats setup, verifies both queues, and restores its own firewall
+rule in `finally`. It must not be run on a user's PC. A framework-preloaded runner that cannot
+safely meet these preconditions is a test blocker, not evidence of an offline clean install.
+
+An actual signed clean offline install, both printing paths on the final installed payload,
+same-version no-redeployment, preserved existing data, and visible end-user error/warning
+handling are release gates. Local unsigned builds, mock tests and a warm machine do not replace
+them. Keep the published release/assets unchanged until the exact signed EXE passes; attach or
+publish it only after explicit authorization. LGPL corresponding-source assets remain required.
+
 ## Known review risks
 
 - Launching the **SaveAs** app from Start opens an empty window (the PSA entry point has no UI).

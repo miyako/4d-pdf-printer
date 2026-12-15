@@ -1,0 +1,40 @@
+{
+  "version": "0.2.7.0",
+  "identity": "FourDJapan.GenericPrintToPDF",
+  "publisher": "CN=株式会社フォーディー・ジャパン, O=株式会社フォーディー・ジャパン, L=渋谷区, S=Tokyo-to, C=JP",
+  "source_sha": "6fc19598b65abe51d10296645e26c35575e1eaf9",
+  "run_id": "49500152257",
+  "kit": {
+    "file": "GenericPrintToPDF-0.2.7.0-sideload.zip",
+    "url": "https://github.com/miyako/4d-pdf-printer/releases/download/v0.2.7.0/GenericPrintToPDF-0.2.7.0-sideload.zip",
+    "sha256": "2fe4bb6b7092bf458acfe83c452125445dd81db9bdc6ee6ca0c1d4cdbdc5c11c"
+  },
+  "files": [
+    {
+      "file": "FourDJapan.GenericPrintToPDF_0.2.7.0.msixbundle",
+      "url": "https://github.com/miyako/4d-pdf-printer/releases/download/v0.2.7.0/FourDJapan.GenericPrintToPDF_0.2.7.0.msixbundle",
+      "sha256": "80958ff53f1bea87ed97ee8d106234f704a80eba683defb00acd6c08feef6fd5",
+      "kind": "bundle"
+    },
+    {
+      "file": "Microsoft.VCLibs.x64.14.00.Desktop.appx",
+      "url": "https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx",
+      "sha256": "b56a9101f706f9d95f815f5b7fa6efbac972e86573d378b96a07cff5540c5961",
+      "kind": "framework",
+      "architecture": "x64",
+      "identity": "Microsoft.VCLibs.140.00.UWPDesktop",
+      "version": "14.0.33321.0",
+      "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "file": "Microsoft.VCLibs.arm64.14.00.Desktop.appx",
+      "url": "https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx",
+      "sha256": "9a7f6d69ea6cf042ea8680b7cd0bfaa9c04f0f6cc89055d43f7f6cd0250508d3",
+      "kind": "framework",
+      "architecture": "arm64",
+      "identity": "Microsoft.VCLibs.140.00.UWPDesktop",
+      "version": "14.0.33321.0",
+      "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    }
+  ]
+}
