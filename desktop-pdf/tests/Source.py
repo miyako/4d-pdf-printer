@@ -115,6 +115,17 @@ def offline_fixture(root):
 
 
 class Source(unittest.TestCase):
+    def test_offline_signing_artifact_contract(self):
+        workflow = (ROOT / ".github/workflows/offline-setup.yml").read_text()
+        upload = workflow.split("        id: upload\n", 1)[1].split(
+            "\n      - uses: actions/upload-artifact@", 1
+        )[0]
+        self.assertIn("name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/setup/GenericPrintToPDF-setup.exe\n", upload)
+        self.assertIn("if-no-files-found: error\n", upload)
+        self.assertIn("unsigned-artifact-id: ${{ needs.build.outputs.artifact-id }}", workflow)
+        self.assertIn("unsigned-artifact-digest: ${{ needs.build.outputs.artifact-digest }}", workflow)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_offline_signing_gate_requires_owner_confirmation_and_exact_dispatch(self):
         workflow = (ROOT / ".github/workflows/offline-setup.yml").read_text()
