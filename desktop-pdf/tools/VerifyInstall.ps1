@@ -60,6 +60,10 @@ try {
         Check "$uri queue" ($printer.Count -eq 1) "$($printer.Count) queue(s) on port $prefix*"
         if ($printer.Count -ne 1) { continue }
         $name = $printer[0].Name
+        $status = [string]$printer[0].PrinterStatus
+        $ready = $status -notmatch '\b(Paused|PendingDeletion)\b'
+        Check "$uri queue ready" $ready "status $status"
+        if (-not $ready) { continue }
 
         $key = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Printers\${sid}:$name" -ErrorAction SilentlyContinue
         $driverData = if ($key) { $key.OpenSubKey('PrinterDriverData') } else { $null }

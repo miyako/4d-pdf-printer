@@ -32,6 +32,7 @@ app with its dependencies and adds both printers within a few seconds. Updates a
      signed with a development certificate include a `.cer`, which it trusts (one UAC prompt);
    - downloads the Microsoft Visual C++ runtime framework only if it is missing;
    - installs or updates the package for your user account;
+     if the exact package is already installed, its payload is checked and redeployment is skipped;
    - waits for both printers and runs `VerifyInstall.ps1`. Missing queues, package or runtime
      problems, and Silent printer capability mismatches fail installation verification.
 

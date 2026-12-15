@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDENCY = "8b34e5669bec822bb82768fd61b0483bbdd74567"
@@ -117,6 +118,8 @@ class Source(unittest.TestCase):
                 ("silent-default", "1664389292", 1, False),
                 ("missing-save", "1664389292", 1, False),
                 ("missing-silent", "1664389292", 1, False),
+                ("saveas-paused", "1664389292", 1, False),
+                ("silent-pending", "1664389292", 1, False),
                 ("bad-package", "1664389292", 1, False),
                 ("bad-runtime", "1664389292", 1, False),
                 ("bad-override", "1664389292", 1, False),
@@ -145,10 +148,12 @@ function Get-AppxPackage {{
 }}
 function Get-Printer {{
     if ($global:case -ne 'missing-silent') {{
-        [pscustomobject]@{{ Name='Silent'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:silent_test' }}
+        $status = if ($global:case -eq 'silent-pending') {{ 'Paused, PendingDeletion' }} else {{ 'Normal' }}
+        [pscustomobject]@{{ Name='Silent'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:silent_test'; PrinterStatus=$status }}
     }}
     if ($global:case -ne 'missing-save') {{
-        [pscustomobject]@{{ Name='SaveAs'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:save-as_test' }}
+        $status = if ($global:case -eq 'saveas-paused') {{ 'Paused' }} else {{ 'Normal' }}
+        [pscustomobject]@{{ Name='SaveAs'; PortName='FourDJapan.GenericPrintToPDF-family_desktop-pdf:save-as_test'; PrinterStatus=$status }}
     }}
 }}
 function Get-Item {{
@@ -187,6 +192,126 @@ exit $LASTEXITCODE
                         checks = [check for check in output["checks"] if not check["ok"]]
                         self.assertEqual(len(checks), 1)
                         self.assertEqual(checks[0]["severity"], "warning" if warnings else "error")
+                    if case in ("saveas-paused", "silent-pending"):
+                        self.assertTrue(any(check["check"].endswith("queue ready") and
+                                            check["severity"] == "error" for check in output["checks"]))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_exact_installed_package_payload(self):
+        windows_ps = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        pwsh = shutil.which("pwsh")
+        self.assertIsNotNone(pwsh)
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        functions = installer.split("function Read-ZipXml", 1)[1].split("\n$os =", 1)[0]
+        functions = "function Read-ZipXml" + functions
+        manifest = (b'<Package><Identity Name="Test.Package" Publisher="CN=Test" Version="1.2.3.0" '
+                    b'ProcessorArchitecture="arm64"/></Package>')
+        bundle_manifest = (b'<Bundle><Packages><Package Type="application" Architecture="arm64" '
+                           b'FileName="arm64.msix"/></Packages></Bundle>')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / "installed"
+            installed.mkdir()
+            package = root / "test.msix"
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("AppxManifest.xml", manifest)
+                archive.writestr("Runtime/payload.bin", b"verified payload")
+                archive.writestr("[Content_Types].xml", b"container metadata")
+            (installed / "AppxManifest.xml").write_bytes(manifest)
+            (installed / "Runtime").mkdir()
+            payload = installed / "Runtime/payload.bin"
+            bundle = root / "test.msixbundle"
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("AppxMetadata/AppxBundleManifest.xml", bundle_manifest)
+                archive.writestr("arm64.msix", package.read_bytes())
+            for executable in (windows_ps, pwsh):
+                cases = []
+                for case, expected in (("matching", "MATCH"), ("different", "ERROR"),
+                                       ("missing", "ERROR"), ("unhealthy", "ERROR"),
+                                       ("other-version", "ABSENT")):
+                    status = "Error" if case == "unhealthy" else "Ok"
+                    version = "1.2.2.0" if case == "other-version" else "1.2.3.0"
+                    write = "modified" if case == "different" else "verified payload"
+                    setup = f"[IO.File]::WriteAllText('{str(payload).replace(chr(39), chr(39)*2)}', '{write}')"
+                    if case == "missing":
+                        setup += f"; [IO.File]::Delete('{str(payload).replace(chr(39), chr(39)*2)}')"
+                    for candidate in (package, bundle):
+                        cases.append(f"""
+$global:caseVersion = '{version}'; $global:caseStatus = '{status}'
+{setup}
+try {{
+    $result = Find-ExactInstalledPackage '{str(candidate).replace("'", "''")}' 'arm64'
+    $actual = if ($result) {{ 'MATCH' }} else {{ 'ABSENT' }}
+}} catch {{ $actual = 'ERROR' }}
+if ($actual -cne '{expected}') {{ throw '{case} {candidate.name}: expected {expected}, got ' + $actual }}
+""")
+                script = f"""
+$ErrorActionPreference = 'Stop'
+function Get-AppxPackage {{
+    param([string]$Name)
+    [pscustomobject]@{{ Name='Test.Package'; Publisher='CN=Test'; Version=[version]$global:caseVersion;
+        Architecture='Arm64'; Status=$global:caseStatus; InstallLocation='{str(installed).replace("'", "''")}' }}
+}}
+{functions}
+{''.join(cases)}
+'PASS'
+"""
+                encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+                result = subprocess.run(
+                    [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
+                )
+                with self.subTest(executable=executable):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), "PASS", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_sideload_exact_package_deployment_gate(self):
+        windows_ps = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        block = installer.split('Step "Checking installed package against', 1)[1]
+        block = 'Step "Checking installed package against' + block.split("\nif (-not $installed)", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Config").mkdir()
+            (root / "Config/IntegrationPdc.xml").touch()
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$Package = 'package.msix'; $arch = 'arm64'
+$signer = [pscustomobject]@{{ Subject = 'CN=Test' }}
+$global:calls = [Collections.Generic.List[string]]::new()
+$candidate = [pscustomobject]@{{ Name='Test.Package'; Publisher='CN=Test'; Architecture='arm64';
+    InstallLocation='{str(root).replace("'", "''")}'; PackageFullName='Test.Package-full' }}
+function Step([string]$Text) {{ }}
+function Find-ExactInstalledPackage {{ param($Path, $Architecture)
+    if ($global:case -eq 'mismatch') {{ throw 'payload mismatch' }}
+    if ($global:case -ne 'new') {{ $candidate }}
+}}
+function Add-AppxPackage {{ param($Path, $DependencyPath, [switch]$ForceApplicationShutdown)
+    $global:calls.Add($Path)
+}}
+function Get-AppxPackage {{ $candidate }}
+foreach ($global:case in 'exact', 'dependency', 'new', 'mismatch') {{
+    $global:calls.Clear()
+    $dependencies = if ($global:case -eq 'dependency') {{ @('dependency.appx') }} else {{ @() }}
+    try {{
+{block}
+        if ($global:case -eq 'mismatch') {{ throw 'missing mismatch error' }}
+        $expected = switch ($global:case) {{ 'exact' {{ '' }} 'dependency' {{ 'dependency.appx' }} 'new' {{ 'package.msix' }} }}
+        if (($global:calls -join ',') -cne $expected) {{ throw "unexpected deployments for $global:case" }}
+    }} catch {{
+        if ($global:case -ne 'mismatch' -or $_.Exception.Message -cne 'payload mismatch' -or $global:calls.Count) {{ throw }}
+    }}
+}}
+'PASS'
+"""
+            encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+            result = subprocess.run(
+                [windows_ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("PASS", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_install_verifier_selects_release_or_explicit_package(self):

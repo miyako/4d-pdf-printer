@@ -19,6 +19,86 @@ function Single([string]$Filter, [string]$What) {
     if ($found.Count -ne 1) { throw "Expected exactly one $What next to this script; pass -$What explicitly." }
     $found[0].FullName
 }
+function Read-ZipXml($Archive, [string]$Name) {
+    $entry = $Archive.GetEntry($Name)
+    if (-not $entry) { throw "Package is missing $Name." }
+    $reader = [IO.StreamReader]::new($entry.Open())
+    try { [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+function Find-ExactInstalledPackage([string]$Path, [string]$Architecture) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stream = [IO.File]::OpenRead($Path)
+    $archive = $null
+    $innerStream = $null
+    $inner = $null
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        $contents = $archive
+        if ($Path -match '\.(msixbundle|appxbundle)$') {
+            $bundle = Read-ZipXml $archive 'AppxMetadata/AppxBundleManifest.xml'
+            $packages = @($bundle.SelectNodes('/*[local-name()="Bundle"]/*[local-name()="Packages"]/*[local-name()="Package"]') |
+                Where-Object { $_.GetAttribute('Type') -ieq 'application' -and $_.GetAttribute('Architecture') -ieq $Architecture })
+            if ($packages.Count -ne 1) { throw "Expected one $Architecture application package in bundle; found $($packages.Count)." }
+            $entry = $archive.GetEntry($packages[0].GetAttribute('FileName'))
+            if (-not $entry) { throw 'Bundle application package is missing.' }
+            $innerStream = [IO.MemoryStream]::new()
+            $entryStream = $entry.Open()
+            try { $entryStream.CopyTo($innerStream) } finally { $entryStream.Dispose() }
+            $innerStream.Position = 0
+            $inner = [IO.Compression.ZipArchive]::new($innerStream, [IO.Compression.ZipArchiveMode]::Read)
+            $contents = $inner
+        }
+        $manifest = Read-ZipXml $contents 'AppxManifest.xml'
+        $identity = $manifest.SelectSingleNode('/*[local-name()="Package"]/*[local-name()="Identity"]')
+        if (-not $identity) { throw 'Package identity is missing.' }
+        $name = $identity.GetAttribute('Name')
+        $publisher = $identity.GetAttribute('Publisher')
+        $version = $identity.GetAttribute('Version')
+        $packageArch = $identity.GetAttribute('ProcessorArchitecture')
+        if (-not $name -or -not $publisher -or -not $version -or $packageArch -ine $Architecture) {
+            throw 'Package identity or architecture is invalid.'
+        }
+        $matches = @(Get-AppxPackage -Name $name | Where-Object {
+            $_.Name -ceq $name -and $_.Publisher -ceq $publisher -and $_.Version.ToString() -ceq $version -and
+            $_.Architecture.ToString() -ieq $packageArch
+        })
+        if ($matches.Count -eq 0) { return $null }
+        if ($matches.Count -ne 1 -or $matches[0].Status.ToString() -cne 'Ok') {
+            throw "Installed $name $version is ambiguous or unhealthy; refusing to redeploy it automatically."
+        }
+        $installed = $matches[0]
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($file in $contents.Entries) {
+                if (-not $file.Name) { continue }
+                $relative = $file.FullName
+                if ($relative -ceq '[Content_Types].xml') { continue }
+                if ($relative -match '(^/|\\|:|(^|/)\.\.?(/|$)|//)' -or -not $seen.Add($relative)) {
+                    throw "Invalid package entry: $relative"
+                }
+                $target = Join-Path $installed.InstallLocation $relative.Replace('/', '\')
+                if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                    throw "Installed package payload is missing $relative; refusing to redeploy automatically."
+                }
+                $expected = $file.Open()
+                try { $expectedHash = $sha.ComputeHash($expected) } finally { $expected.Dispose() }
+                $actual = [IO.File]::OpenRead($target)
+                try { $actualHash = $sha.ComputeHash($actual) } finally { $actual.Dispose() }
+                if ([Convert]::ToBase64String($expectedHash) -cne [Convert]::ToBase64String($actualHash)) {
+                    throw "Installed package payload differs at $relative; refusing to redeploy automatically."
+                }
+            }
+        } finally { $sha.Dispose() }
+        $installed
+    } finally {
+        if ($inner) { $inner.Dispose() }
+        if ($innerStream) { $innerStream.Dispose() }
+        if ($archive) { $archive.Dispose() }
+        $stream.Dispose()
+    }
+}
 
 $os = [Environment]::OSVersion.Version
 if ($os.Build -lt 26100) { throw "Windows 11 24H2 (build 26100) or later is required; this is build $($os.Build)." }
@@ -72,14 +152,20 @@ if ($present.Count -gt 0) {
     $dependencies += $download
 }
 
-Step "Installing $([IO.Path]::GetFileName($Package))"
-if ($dependencies.Count) { Add-AppxPackage -Path $Package -DependencyPath $dependencies -ForceApplicationShutdown }
-else { Add-AppxPackage -Path $Package -ForceApplicationShutdown }
-
-$installed = $null
-$publisher = $signer.Subject
-foreach ($candidate in @(Get-AppxPackage | Where-Object { $_.Publisher -eq $publisher -and $_.Architecture.ToString().ToLowerInvariant() -eq $arch })) {
-    if (Test-Path -LiteralPath (Join-Path $candidate.InstallLocation 'Config\IntegrationPdc.xml')) { $installed = $candidate }
+Step "Checking installed package against $([IO.Path]::GetFileName($Package))"
+$installed = Find-ExactInstalledPackage $Package $arch
+if ($installed) {
+    foreach ($dependency in $dependencies) { Add-AppxPackage -Path $dependency }
+    Write-Host "    exact package already installed; skipping redeployment"
+} else {
+    Step "Installing $([IO.Path]::GetFileName($Package))"
+    if ($dependencies.Count) { Add-AppxPackage -Path $Package -DependencyPath $dependencies -ForceApplicationShutdown }
+    else { Add-AppxPackage -Path $Package -ForceApplicationShutdown }
+    $installed = $null
+    $publisher = $signer.Subject
+    foreach ($candidate in @(Get-AppxPackage | Where-Object { $_.Publisher -eq $publisher -and $_.Architecture.ToString().ToLowerInvariant() -eq $arch })) {
+        if (Test-Path -LiteralPath (Join-Path $candidate.InstallLocation 'Config\IntegrationPdc.xml')) { $installed = $candidate }
+    }
 }
 if (-not $installed) { throw 'Package installed but could not be found for this user.' }
 Write-Host "    $($installed.PackageFullName)"
