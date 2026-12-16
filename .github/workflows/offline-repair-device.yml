@@ -1,0 +1,86 @@
+name: Offline setup isolated repair
+on:
+  workflow_dispatch:
+    inputs:
+      signing_run:
+        description: Successful offline-setup signing run ID
+        required: true
+        type: string
+      signing_attempt:
+        description: Signing run attempt
+        required: true
+        type: string
+        default: '1'
+      setup_sha256:
+        description: Exact signed setup SHA-256
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
+jobs:
+  repair:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SIGNING_RUN: ${{ inputs.signing_run }}
+      SIGNING_ATTEMPT: ${{ inputs.signing_attempt }}
+      SETUP_SHA256: ${{ inputs.setup_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check signing run identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:SIGNING_RUN -cnotmatch '^[1-9][0-9]*$' -or
+              $env:SIGNING_ATTEMPT -cnotmatch '^[1-9][0-9]*$' -or
+              $env:SETUP_SHA256 -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'Invalid run, source ref, or setup hash.'
+          }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:SIGNING_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.path -cne '.github/workflows/offline-setup.yml' -or
+              $run.event -cne 'workflow_dispatch' -or $run.head_branch -cne 'main' -or
+              $run.head_sha -cne $env:GITHUB_SHA -or $run.status -cne 'completed' -or
+              $run.conclusion -cne 'success' -or "$($run.run_attempt)" -cne $env:SIGNING_ATTEMPT) {
+              throw 'Signing run does not match the successful, current main revision.'
+          }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-signed-${{ inputs.signing_run }}-${{ inputs.signing_attempt }}
+          run-id: ${{ inputs.signing_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/signed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: offline-setup-build-evidence
+          run-id: ${{ inputs.signing_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/build-evidence
+      - name: Validate repair on disposable runner
+        shell: powershell
+        run: |
+          & .\desktop-pdf\setup\Test-OfflineRepair.ps1 `
+            -SignedDirectory "$env:RUNNER_TEMP\signed" `
+            -BuildEvidence "$env:RUNNER_TEMP\build-evidence\setup\setup-build-evidence.json" `
+            -ExpectedSetupSha256 $env:SETUP_SHA256 `
+            -ExpectedSourceSha $env:GITHUB_SHA `
+            -SigningRun $env:SIGNING_RUN -SigningAttempt $env:SIGNING_ATTEMPT `
+            -OutputDirectory "$env:RUNNER_TEMP\repair-evidence"
+          if ($LASTEXITCODE -ne 0) { throw "Isolated repair failed: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: offline-repair-device-evidence
+          path: ${{ runner.temp }}/repair-evidence
+          if-no-files-found: warn

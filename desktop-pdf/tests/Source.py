@@ -661,6 +661,24 @@ foreach ($global:case in 'exact', 'dependency', 'new', 'offline-new', 'mismatch'
             self.assertIn("PASS", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_repair_device_test_refuses_non_hosted_environment(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        harness = ROOT / "desktop-pdf/setup/Test-OfflineRepair.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "must-not-exist"
+            environment = dict(os.environ, GITHUB_ACTIONS="false", RUNNER_ENVIRONMENT="github-hosted")
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                 "-SignedDirectory", directory, "-BuildEvidence", "unused",
+                 "-ExpectedSetupSha256", "0" * 64, "-ExpectedSourceSha", "0" * 40,
+                 "-SigningRun", "1", "-SigningAttempt", "1", "-OutputDirectory", str(output)],
+                env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only on a fresh disposable GitHub-hosted runner", result.stderr)
+            self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
     def test_exact_package_missing_queue_repair_requires_approval_and_idle_queues(self):
         executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
         installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
