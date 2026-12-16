@@ -51,8 +51,8 @@ Advanced: `powershell -ExecutionPolicy Bypass -File Install-Sideload.ps1 -Packag
 
 ### Single-file offline setup
 
-The offline installer is being validated; the published 0.2.7.0 assets are still the bundle and
-sideload ZIP. Do not distribute unsigned setup builds.
+The published 0.2.7.0 release includes an offline setup as well as the bundle and sideload ZIP.
+Do not distribute unsigned setup builds.
 
 When a verified **`GenericPrintToPDF-setup.exe`** is supplied, download that one file and run it.
 Check its Digital Signatures publisher is **株式会社フォーディー・ジャパン**, then choose **Install**.
