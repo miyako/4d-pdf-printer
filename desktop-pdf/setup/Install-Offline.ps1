@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ResultDirectory)
+param([Parameter(Mandatory)][string]$ResultDirectory, [switch]$RepairMissingQueues)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $env:PSModulePath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
@@ -37,7 +37,8 @@ try {
     })
     if ($present.Count -eq 0) { Add-AppxPackage -Path (Join-Path $PSScriptRoot $dependency.file) -ErrorAction Stop }
     $bundle = @($inputs.files | Where-Object kind -ceq 'bundle')[0]
-    & (Join-Path $PSScriptRoot 'Install-Sideload.ps1') -Package (Join-Path $PSScriptRoot $bundle.file) -Offline
+    & (Join-Path $PSScriptRoot 'Install-Sideload.ps1') -Package (Join-Path $PSScriptRoot $bundle.file) -Offline `
+        -RepairMissingQueues:$RepairMissingQueues
     $report = & (Join-Path $PSScriptRoot 'VerifyInstall.ps1') -PackageName $inputs.identity
     if ($LASTEXITCODE -ne 0) { throw "Installation verification failed: $($report -join ' ')" }
     $verification = ($report -join "`n") | ConvertFrom-Json
@@ -50,6 +51,7 @@ try {
     $message += "`r`nPrint to Generic Print to PDF to choose a file. Use generic-pdf.exe and the (Silent) printer for automation.`r`nLog: $log"
     $code = 0
 } catch {
+    if ($_.Exception.Data['MissingQueueRepair']) { $code = 3 }
     $message = "Setup failed: $($_.Exception.Message)"
     if ($transcribing) { $message += "`r`nLog: $log" }
     Write-Error -Message $message -ErrorAction Continue

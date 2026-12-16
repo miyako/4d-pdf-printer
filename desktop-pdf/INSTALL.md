@@ -41,9 +41,15 @@ settings, with a default of 600 dpi instead of 300 dpi, and may silently substit
 settings. Not all advertised options have been validated; check the resulting PDF when these
 settings matter. The warning does not mean the Silent printer passed with mismatched capabilities.
 
+If the exact package is already installed but one or both queues are missing, the sideload script
+stops instead of silently redeploying. After backing up app data and confirming all its jobs are
+finished, an administrator or user may explicitly rerun it with `-RepairMissingQueues`. This
+re-registers the verified package for the current user; it can recreate queues and change their
+settings. It refuses to repair existing app queues with jobs or queues that are not ready.
+
 Advanced: `powershell -ExecutionPolicy Bypass -File Install-Sideload.ps1 -Package <file> -Certificate <file.cer>`.
 
-### Single-file offline setup (not yet released)
+### Single-file offline setup
 
 The offline installer is being validated; the published 0.2.7.0 assets are still the bundle and
 sideload ZIP. Do not distribute unsigned setup builds.
@@ -55,6 +61,8 @@ frameworks, selects your PC's architecture, and installs for your current Window
 No network download, certificate import, administrator request, forced app shutdown, uninstall,
 or printer reset is performed. Close active print jobs first. An existing newer version is not
 downgraded; an exact installed package is verified rather than redeployed.
+If that package is intact but its printers are missing, interactive setup asks before attempting
+the current-user registration repair described above. Silent setup never approves repair.
 
 Windows must already trust the Microsoft and application signing chains; setup fails rather
 than importing certificates if offline trust validation fails. Missing/broken printers and
