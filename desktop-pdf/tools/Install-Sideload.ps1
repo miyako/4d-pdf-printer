@@ -9,7 +9,8 @@ param(
     [string]$Package,
     [string]$Certificate,
     [int]$QueueTimeoutSeconds = 120,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$RepairMissingQueues
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -25,6 +26,31 @@ function Read-ZipXml($Archive, [string]$Name) {
     if (-not $entry) { throw "Package is missing $Name." }
     $reader = [IO.StreamReader]::new($entry.Open())
     try { [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+function Repair-ExactPackageQueues($Installed, [switch]$Approved) {
+    $prefix = "$($Installed.PackageFamilyName)_desktop-pdf:"
+    $queues = @(Get-Printer | Where-Object { $_.PortName -like "$prefix*" })
+    $missing = @('save-as', 'silent' | Where-Object {
+        $kind = $_
+        @($queues | Where-Object { $_.PortName -like "$prefix${kind}_*" }).Count -eq 0
+    })
+    if (-not $missing.Count) { return }
+    if (-not $Approved) {
+        $error = [InvalidOperationException]::new(
+            "The exact package is installed, but these printer queues are missing: $($missing -join ', '). Repair requires your approval; it may recreate queues and change their settings.")
+        $error.Data['MissingQueueRepair'] = $true
+        throw $error
+    }
+    foreach ($queue in $queues) {
+        if ($queue.JobCount -gt 0 -or $queue.PrinterStatus.ToString() -notin 'Normal', 'Idle' -or
+            @(Get-PrintJob -PrinterName $queue.Name -ErrorAction Stop).Count -gt 0) {
+            throw "Cannot repair while printer $($queue.Name) has jobs or is not ready. No repair was attempted."
+        }
+    }
+    $manifest = Join-Path $Installed.InstallLocation 'AppxManifest.xml'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw 'Installed package manifest is missing; no repair was attempted.' }
+    Step 'Repairing missing queues by re-registering the verified package for this user'
+    Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
 }
 function Find-ExactInstalledPackage([string]$Path, [string]$Architecture, [string]$SignerThumbprint) {
     Add-Type -AssemblyName System.IO.Compression
@@ -172,6 +198,10 @@ $installed = Find-ExactInstalledPackage $Package $arch $signer.Thumbprint
 if ($installed) {
     foreach ($dependency in $dependencies) { Add-AppxPackage -Path $dependency }
     Write-Host "    exact package already installed; skipping redeployment"
+    Repair-ExactPackageQueues $installed -Approved:$RepairMissingQueues
+    if ($RepairMissingQueues) {
+        $installed = Find-ExactInstalledPackage $Package $arch $signer.Thumbprint
+    }
 } else {
     Step "Installing $([IO.Path]::GetFileName($Package))"
     $deployment = @{ Path = $Package }

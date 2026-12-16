@@ -7,6 +7,9 @@
 #ifndef PackageVersion
   #error PackageVersion is required.
 #endif
+#ifndef SetupMutexName
+  #define SetupMutexName "FourDJapan.GenericPrintToPDF.OfflineSetup"
+#endif
 
 [Setup]
 AppId=FourDJapan.GenericPrintToPDF.OfflineSetup
@@ -26,12 +29,12 @@ Compression=lzma2
 SolidCompression=yes
 CloseApplications=no
 RestartApplications=no
-SetupMutex=FourDJapan.GenericPrintToPDF.OfflineSetup
+SetupMutex={#SetupMutexName}
 WizardStyle=modern
 
 [Messages]
 WelcomeLabel1=Install Generic Print to PDF
-WelcomeLabel2=Adds Save As and Silent PDF printers for your Windows account. Everything required is included; no download or administrator access is requested. Existing printer data is preserved. Close active print jobs before continuing.
+WelcomeLabel2=Adds Save As and Silent PDF printers for your Windows account. Everything required is included; no download or administrator access is requested. Back up app data and close active print jobs before continuing.
 
 [Files]
 Source: "{#PayloadDirectory}\*"; Flags: dontcopy
@@ -47,6 +50,8 @@ var
   Lines: TArrayOfString;
   Index: Integer;
   Started: Boolean;
+  RepairApproved: Boolean;
+  RepairArgument: String;
 begin
   if Attempted then begin
     Result := BackendMessage;
@@ -55,11 +60,16 @@ begin
   Attempted := True;
   BackendExitCode := 1;
   ExtractTemporaryFiles('*');
+  RepairApproved := False;
+  repeat
+  BackendMessage := '';
+  RepairArgument := '';
+  if RepairApproved then RepairArgument := ' -RepairMissingQueues';
   { Native PowerShell avoids 32-bit module/path redirection on x64 and ARM64. }
   Started := Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
     ExpandConstant('{tmp}\Install-Offline.ps1') + '" -ResultDirectory "' +
-    ExpandConstant('{tmp}') + '"', '', SW_HIDE, ewWaitUntilTerminated, BackendExitCode);
+    ExpandConstant('{tmp}') + '"' + RepairArgument, '', SW_HIDE, ewWaitUntilTerminated, BackendExitCode);
   if LoadStringsFromFile(ExpandConstant('{tmp}\result.txt'), Lines) then begin
     for Index := 0 to GetArrayLength(Lines) - 1 do begin
       if Index > 0 then BackendMessage := BackendMessage + #13#10;
@@ -76,6 +86,21 @@ begin
   end;
   if not Started then
     BackendMessage := 'Could not start Windows PowerShell. ' + BackendMessage;
+  if Started and (BackendExitCode = 3) and (not RepairApproved) and (not WizardSilent) then begin
+    if MsgBox('The installed package is verified, but one or both printer queues are missing.' + #13#10#13#10 +
+      'Back up app data first. Repair re-registers the package for this Windows account. ' +
+      'It may recreate printer queues and change their settings. ' +
+      'Setup refuses to repair queues with jobs or queues that are not ready.' + #13#10#13#10 +
+      'Do you want to repair the missing printers?', mbConfirmation, MB_YESNO) = IDYES then begin
+      if DeleteFile(ExpandConstant('{tmp}\result.txt')) then begin
+        RepairApproved := True;
+        continue;
+      end;
+      BackendMessage := 'Cannot clear the previous installation report. No repair was attempted.';
+    end;
+  end;
+  break;
+  until False;
   Log(BackendMessage);
   if (not Started) or (BackendExitCode <> 0) then
     Result := BackendMessage

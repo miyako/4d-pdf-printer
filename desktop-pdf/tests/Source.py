@@ -299,10 +299,15 @@ foreach ($global:case in 'valid','hash','signature','publisher','bundle','framew
             for name in ("Payload.ps1", "Install-Offline.ps1"):
                 shutil.copyfile(ROOT / "desktop-pdf/setup" / name, root / name)
             (root / "Install-Sideload.ps1").write_text("""
-param($Package, [switch]$Offline)
+param($Package, [switch]$Offline, [switch]$RepairMissingQueues)
 if (-not $Offline) { throw 'Offline mode was not requested.' }
 $global:calls.Add('main')
 if ($global:case -ceq 'main-fail') { throw 'synthetic main failure' }
+if ($global:case -ceq 'missing') {
+    $failure = [InvalidOperationException]::new('synthetic missing queues')
+    $failure.Data['MissingQueueRepair'] = $true
+    throw $failure
+}
 """)
             (root / "VerifyInstall.ps1").write_text("""
 param($PackageName)
@@ -347,12 +352,13 @@ function Add-AppxPackage {{
         throw 'wrong dependency architecture'
     }}
 }}
-foreach ($global:case in 'fresh','present','warning','untrusted','newer','busy','framework-fail','main-fail','verify-fail') {{
+foreach ($global:case in 'fresh','present','warning','untrusted','newer','busy','framework-fail','main-fail','verify-fail','missing') {{
     $global:calls.Clear()
     $result = Join-Path $root $global:case
     New-Item -ItemType Directory -Path $result | Out-Null
     & (Join-Path $root 'Install-Offline.ps1') -ResultDirectory $result
     $code = $LASTEXITCODE
+    if ($global:case -ceq 'missing' -and $code -ne 3) {{ throw 'Missing queue repair signal lost.' }}
     $ok = $global:case -in 'fresh','present','warning'
     if (($code -eq 0) -ne $ok) {{ throw "Wrong exit for $global:case" }}
     $message = Get-Content -LiteralPath (Join-Path $result 'result.txt') -Raw -Encoding UTF8
@@ -387,6 +393,7 @@ foreach ($global:case in 'fresh','present','warning','untrusted','newer','busy',
                 ("failed", "Synthetic package deployment failure.", 37, False),
                 ("missing", None, 0, False),
                 ("empty", "", 0, False),
+                ("repair-required", "Synthetic missing printer queues.", 3, False),
             ):
                 payload, out = root / case / "payload", root / case / "out"
                 payload.mkdir(parents=True)
@@ -401,7 +408,8 @@ foreach ($global:case in 'fresh','present','warning','untrusted','newer','busy',
                 (payload / "Install-Offline.ps1").write_text(script)
                 build = subprocess.run(
                     [compiler, "/Q", f"/DPayloadDirectory={payload}", f"/DOutputDirectory={out}",
-                     "/DPackageVersion=0.2.7.0", str(ROOT / "desktop-pdf/setup/OfflineSetup.iss")],
+                     "/DPackageVersion=0.2.7.0", "/DSetupMutexName=FourDJapan.GenericPrintToPDF.OfflineSetup.Test",
+                     str(ROOT / "desktop-pdf/setup/OfflineSetup.iss")],
                     capture_output=True, text=True, errors="replace", timeout=120
                 )
                 self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -628,6 +636,7 @@ function Add-AppxPackage {{ param($Path, $DependencyPath, [switch]$ForceApplicat
     $global:calls.Add($Path)
 }}
 function Get-AppxPackage {{ $candidate }}
+function Repair-ExactPackageQueues {{ param($Installed, [switch]$Approved) }}
 foreach ($global:case in 'exact', 'dependency', 'new', 'offline-new', 'mismatch') {{
     $global:calls.Clear()
     $Offline = $global:case -ceq 'offline-new'
@@ -649,6 +658,88 @@ foreach ($global:case in 'exact', 'dependency', 'new', 'offline-new', 'mismatch'
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("PASS", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_repair_device_test_refuses_non_hosted_environment(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        harness = ROOT / "desktop-pdf/setup/Test-OfflineRepair.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "must-not-exist"
+            environment = dict(os.environ, GITHUB_ACTIONS="false", RUNNER_ENVIRONMENT="github-hosted")
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(harness),
+                 "-SignedDirectory", directory, "-BuildEvidence", "unused",
+                 "-ExpectedSetupSha256", "0" * 64, "-ExpectedSourceSha", "0" * 40,
+                 "-SigningRun", "1", "-SigningAttempt", "1", "-OutputDirectory", str(output)],
+                env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only on a fresh disposable GitHub-hosted runner", result.stderr)
+            self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_exact_package_missing_queue_repair_requires_approval_and_idle_queues(self):
+        executable = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        installer = (ROOT / "desktop-pdf/tools/Install-Sideload.ps1").read_text()
+        repair = "function Repair-ExactPackageQueues" + installer.split(
+            "function Repair-ExactPackageQueues", 1
+        )[1].split("\nfunction Find-ExactInstalledPackage", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AppxManifest.xml").touch()
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$package = [pscustomobject]@{{ PackageFamilyName='fixture'; InstallLocation='{str(root).replace("'", "''")}' }}
+$global:calls = [Collections.Generic.List[string]]::new()
+function Step([string]$Text) {{ }}
+function Get-Printer {{
+    if ($global:case -in 'both','partial','busy','paused','job-enumerated','job-error','failure') {{
+        $status = if ($global:case -ceq 'paused') {{ 'Paused' }} else {{ 'Normal' }}
+        $jobs = if ($global:case -ceq 'busy') {{ 1 }} else {{ 0 }}
+        [pscustomobject]@{{ Name='Save As'; PortName='fixture_desktop-pdf:save-as_user'; JobCount=$jobs; PrinterStatus=$status }}
+    }}
+    if ($global:case -ceq 'both') {{
+        [pscustomobject]@{{ Name='Silent'; PortName='fixture_desktop-pdf:silent_user'; JobCount=0; PrinterStatus='Normal' }}
+    }}
+}}
+function Get-PrintJob {{
+    param($PrinterName)
+    if ($global:case -ceq 'job-error') {{ throw 'cannot inspect jobs' }}
+    if ($global:case -ceq 'job-enumerated') {{ [pscustomobject]@{{ Id=1 }} }}
+}}
+function Add-AppxPackage {{
+    param($Register, [switch]$DisableDevelopmentMode)
+    if ($Register -cne (Join-Path $package.InstallLocation 'AppxManifest.xml') -or -not $DisableDevelopmentMode) {{
+        throw 'wrong registration parameters'
+    }}
+    $global:calls.Add('register')
+    if ($global:case -ceq 'failure') {{ throw 'registration failed' }}
+}}
+{repair}
+foreach ($global:case in 'both','missing-unapproved','missing-approved','partial','busy','paused','job-enumerated','job-error','failure') {{
+    $global:calls.Clear()
+    $approved = $global:case -ne 'missing-unapproved'
+    $errorRecord = $null
+    try {{ Repair-ExactPackageQueues $package -Approved:$approved }} catch {{ $errorRecord = $_ }}
+    $expectedCalls = if ($global:case -in 'missing-approved','partial','failure') {{ 1 }} else {{ 0 }}
+    $expectedError = $global:case -in 'missing-unapproved','busy','paused','job-enumerated','job-error','failure'
+    if ($global:calls.Count -ne $expectedCalls -or (($null -ne $errorRecord) -ne $expectedError)) {{
+        throw "Unexpected repair behavior: $global:case"
+    }}
+    if ($global:case -ceq 'missing-unapproved' -and -not $errorRecord.Exception.Data['MissingQueueRepair']) {{
+        throw 'Missing approval signal'
+    }}
+}}
+'PASS'
+"""
+            path = root / "repair-test.ps1"
+            path.write_text(script, encoding="utf-8-sig")
+            result = subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-File", str(path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS", result.stdout)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
